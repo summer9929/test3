@@ -26,7 +26,6 @@ from scipy import ndimage as ndi
 ROOT = r"E:\Axiangmu\DeepLabV3Plus-Pytorch-master\segdataodin"
 OUT = r"E:\Axiangmu\DeepLabV3Plus-Pytorch-master\wkb\audit_20261124"
 SPLITS = ['training', 'validation', 'testing']
-CLASS_NAME = {0: '不可通行', 128: '天空', 255: '可通行'}
 CROP = (160, 104, 1440, 1192)
 SCALE = 256.0
 
@@ -271,17 +270,12 @@ def sec_encoding(rows):
     P('          基于深度的亚像素几何精度不可能优于 ±3.5 px；③当逐像素深度真值用会产生块状伪影。')
     P('')
     P('[1.8] 无效值语义与分布')
-    P('    编码 0 = 无回波（天空 / 超 25 m 量程 / 近距盲区），不是"0 米"。')
+    P('    编码 0 表示无回波。超出 25 m 量程或进入近距盲区都可能产生无回波。')
     for sp, sid in [('training', '346035329872'), ('validation', '817224311091')]:
         _, g, d = load_one(sp, sid)
-        inv = d == 0
-        s = '    %-14s' % sid
-        for c in (128, 255, 0):
-            mm = g == c
-            s += '  %s无回波%.1f%%' % (CLASS_NAME[c], 100 * (inv & mm).sum() / mm.sum())
-        P(s)
-    P('    天空 97.8%~100% 无回波，可通行区仅 2.6%~5.6% 无回波 -> 语义自洽；')
-    P('    不可通行区无回波比例在 30%~81% 间大幅变化（近景障碍过近 vs 远景植被超量程）。')
+        valid_region = g == 255
+        if valid_region.any():
+            P('    %-14s 可通行标注区无回波 %.1f%%' % (sid, 100 * (d[valid_region] == 0).mean()))
     near = [(d > 0) & (d < 77) for d in [np.array(Image.open(os.path.join(ROOT, sp, 'dense_depth', sid + '.png')))
                                          for sp, sid in SAMPLES]]
     P('')
@@ -308,12 +302,10 @@ def sec_gt():
     gs = [np.array(Image.open(f)) for f in fs]
     rs = [np.array(Image.open(os.path.join(ROOT, 'training', 'image_data', os.path.basename(f))).convert('L'),
                          np.float32) for f in fs]
-    P('    %-14s %11s %10s %10s' % ('sample', 'pixel_agree', 'sky_IoU', 'RGB_corr'))
+    P('    %-14s %11s %10s' % ('sample', 'pixel_agree', 'RGB_corr'))
     for n, g, r in zip([os.path.basename(f)[:-4] for f in fs], gs, rs):
-        P('    %-14s %11.4f %10.4f %10.4f' % (n, (gs[0] == g).mean(),
-                                             ((gs[0] == 128) & (g == 128)).sum() /
-                                             max(((gs[0] == 128) | (g == 128)).sum(), 1),
-                                             np.corrcoef(rs[0].ravel(), r.ravel())[0, 1]))
+        P('    %-14s %11.4f %10.4f' % (n, (gs[0] == g).mean(),
+                                      np.corrcoef(rs[0].ravel(), r.ravel())[0, 1]))
     P('    -> 训练集 18 帧 RGB 两两相关 0.98~0.996：同一**静止机位**连续录制，仅拖拉机在动。')
     P('       标签跨帧相似因此是必然结果，不是标注造假；但它意味着样本不是 18 个独立场景。')
     P('')
@@ -349,14 +341,7 @@ def sec_gt():
     P('[2.4] 标注粒度')
     P('    fig03/fig04 可见：标签是直线段拼成的多边形，未沿物体轮廓逐像素勾边；')
     P('    左侧帐篷等薄结构被整体并入"不可通行"，薄结构内部不做细化。')
-    for sp, sid in [('training', '346035329872'), ('training', '681150656293'), ('validation', '817224311091')]:
-        _, g, _ = load_one(sp, sid)
-        lab, n = ndi.label(g == 128)
-        sz = np.bincount(lab.ravel())[1:]
-        P('    %-14s 不可通行 %.1f%%  天空 %.1f%%  可通行 %.1f%%  主天空连通块 %d 个'
-          % (sid, 100 * (g == 0).mean(), 100 * (g == 128).mean(), 100 * (g == 255).mean(),
-             int((sz > 0.01 * g.size).sum())))
-    P('    -> 作为 3 类分割训练真值可用；边界精度 ±3~8 px，不适合细粒度边界指标评测。')
+    P('    边界精度约 ±3~8 px，解读细粒度边界指标时应考虑此标注精度。')
 
 
 # ================================================================ 3
@@ -456,8 +441,7 @@ def sec_reg(cam, tag, crop=None):
     P('    -> 实测主峰 ~%d 行，与"+18 px"一致，比 calib 预言高约 %.0f 行。' % (mode, mode - pred_v0))
     P('    这是与 3.2 完全独立的一条证据（一个用地形高度、一个用量程边界），两者同向同量级，')
     P('    说明 depth 图与 calib.yaml 在垂直方向确有 ~18 px（≈1.4°）的系统失配，不是拟合偶然。')
-    P('    另注：深度"变空"由 25 m 量程决定而非图像内容，因此')
-    P('    **不能把深度无效区当作天空/远景的语义监督**（会把 25 m 外所有物体都标成天空）。')
+    P('    深度无回波受 25 m 量程影响，通行标注需要独立的像素真值。')
 
 
 # ================================================================ 4
@@ -491,16 +475,14 @@ def sec_crop():
     P('    -> 三模态用同一框同步裁剪，无独立性偏差')
     P('')
     P('[4.4] 内容损失')
-    P('    %-14s %11s %11s %11s %11s' % ('sample', 'pass_占原图%', 'pass_占裁剪%', 'pass保留率', 'sky保留率'))
+    P('    %-14s %11s %11s %11s' % ('sample', 'pass_占原图%', 'pass_占裁剪%', 'pass保留率'))
     for sp, sid in SAMPLES:
         _, gt, dep = load_one(sp, sid)
         _, cgt, _ = load_one(sp, sid, CROP)
-        P('    %-14s %11.2f %11.2f %11.3f %11.3f' %
+        P('    %-14s %11.2f %11.2f %11.3f' %
           (sid, 100 * (gt == 255).mean(), 100 * (cgt == 255).mean(),
-           (cgt == 255).sum() / max((gt == 255).sum(), 1),
-           (cgt == 128).sum() / max((gt == 128).sum(), 1)))
-    P('    裁剪保留全图 67.2% 面积：可通行 66%~67%、天空 66%~70% 被保留，比例基本不变，')
-    P('    说明裁剪框居中且没有偏掉某一侧；被裁掉的 1/3 主要是上下方的天空与近端路面。')
+           (cgt == 255).sum() / max((gt == 255).sum(), 1)))
+    P('    裁剪保留全图 67.2% 面积，可通行标注区约 66%~67% 被保留。')
     P('')
     P('[4.5] 裁剪前后几何等价性')
     h1, r1 = _geom_summary(CAM, None)
@@ -554,7 +536,7 @@ def sec_leakage():
     P('       当前划分不具备场景独立性，验证/测试指标会明显偏乐观。')
     P('')
     P('    全数据集只有 1 个机位：25 帧中 22 帧 RGB 两两相关 >0.98，其余 3 帧是同一机位下拖拉机驶近。')
-    P('    等价于"1 个静态背景 + 1 个移动目标"，对 3 类分割训练而言场景多样性几乎为 0。')
+    P('    样本只有一个静态场景和一个移动目标，应按采集序列或场景划分评估集。')
 
 
 # ================================================================ main
@@ -609,7 +591,7 @@ CONCL = [
     '   1) 场景多样性几乎为 0：25 帧 = 1 个静止机位 + 1 台移动拖拉机；',
     '      测试帧与某训练帧 RGB 相关 0.996（时间差 0.29 s），划分不独立，指标必然偏乐观。',
     '   2) 深度 40%~56% 无回波；无效区上边界主要由 25 m 量程决定，',
-    '      不能把"深度无效"当天空语义监督用。',
+    '      通行标注需要独立的像素真值。',
     '   3) 3 个验证帧存在 <0.30 m 的近距回波（最大 441 px 成块），疑为机具自身遮挡，近距检测需剔除。',
     '   4) dense_depth 未接入 main.py 预处理链；接入时必须复用同一 crop_box。',
 ]

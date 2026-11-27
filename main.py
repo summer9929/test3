@@ -13,6 +13,7 @@ from torch.utils import data
 from tqdm import tqdm
 
 import network
+from network.dual_branch import DualBranchDeepLabV3Plus
 from network.input_fusion import expand_rgb_input, input_conv
 import utils
 from datasets import Odin1
@@ -22,6 +23,8 @@ from utils.preprocessing import PreprocessConfig, SegmentationPreprocessor
 from utils.seg_visualization import make_visuals, save_sample_results
 
 PROJECT_ROOT = Path(__file__).resolve().parent
+DUAL_MODEL = 'deeplabv3plus_dual_mobilenet'
+FUSION_KEYS = ('fusion_type', 'fusion_level', 'se_reduction')
 # All dimensions use (height, width). Change network input size ONLY here.
 ODIN1_SOURCE_SIZE_HW = (1296, 1600)
 ODIN1_CROP_SIZE_HW = (1088, 1280)
@@ -39,7 +42,7 @@ def get_preprocess_config(input_channels=4):
                             depth_std=ODIN1_DEPTH_STD)
 
 
-def get_transforms(config=None):
+def get_transforms(config=None, *, keep_cropped_depth=False):
     """Declare both deterministic pipelines here; predict.py uses val_transform."""
     config = config or get_preprocess_config()
     train_transform = SegmentationPreprocessor(
@@ -59,6 +62,7 @@ def get_transforms(config=None):
             et.ExtToTensor(target_type='int64'),
             et.ExtNormalize(config.mean, config.std),
         ]),
+        keep_cropped_depth=keep_cropped_depth,
     )
     return train_transform, val_transform
 
@@ -74,12 +78,46 @@ def available_models():
                           for suffix, module in modules.items()))
 
 
+def add_fusion_arguments(parser):
+    parser.add_argument('--fusion_type', choices=['add', 'se_add'],
+                        help='Dual model fusion (default for a new run: se_add)')
+    parser.add_argument('--fusion_level', choices=['high'], help='Dual model fusion level (default: high)')
+    parser.add_argument('--se_reduction', type=int, help='SE channel reduction (default: 16)')
+
+
+def fusion_config(opts, checkpoint=None):
+    requested = {key: getattr(opts, key, None) for key in FUSION_KEYS}
+    if opts.model != DUAL_MODEL:
+        if any(value is not None for value in requested.values()):
+            raise ValueError('Fusion options require --model %s' % DUAL_MODEL)
+        return {}
+    if opts.input_channels != 4:
+        raise ValueError('The dual model requires --input_channels 4')
+
+    saved = checkpoint if checkpoint and checkpoint.get('model') == opts.model else {}
+    mode = requested['fusion_type'] or saved.get('fusion_type', 'se_add')
+    level = requested['fusion_level'] or saved.get('fusion_level', 'high')
+    reduction = requested['se_reduction']
+    if mode not in ('add', 'se_add') or level != 'high':
+        raise ValueError('The dual model supports add or se_add at fusion_level=high')
+    if mode == 'se_add':
+        if reduction is None:
+            reduction = saved.get('se_reduction') if saved.get('fusion_type') == 'se_add' else 16
+        if type(reduction) is not int or reduction <= 0:
+            raise ValueError('se_reduction must be a positive integer for se_add')
+    elif reduction is not None:
+        raise ValueError('--se_reduction requires --fusion_type se_add')
+    return {'fusion_type': mode, 'fusion_level': level, 'se_reduction': reduction}
+
+
 def get_argparser():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--data_root', default=str(PROJECT_ROOT / 'segdataodin'))
+    parser.add_argument('--data_root', default=str(PROJECT_ROOT / 'odin1_binary'),
+                        help='Root directory of the binary ODIN1 dataset')
     parser.add_argument('--dataset', choices=['odin1'], default='odin1')
     parser.add_argument('--num_classes', type=int, choices=[Odin1.num_classes], default=Odin1.num_classes)
     parser.add_argument('--model', default='deeplabv3plus_mobilenet', choices=available_models())
+    add_fusion_arguments(parser)
     parser.add_argument('--separable_conv', action='store_true')
     parser.add_argument('--output_stride', type=int, default=16, choices=[8, 16])
     parser.add_argument('--test_only', action='store_true')
@@ -98,7 +136,7 @@ def get_argparser():
     parser.add_argument('--input_channels', type=int, choices=[3, 4], default=4,
                         help='4: RGB-D baseline; 3: original RGB baseline')
     parser.add_argument('--init_rgb_ckpt', default=None,
-                        help='Initialize RGB-D from an RGB three-class checkpoint; starts a fresh optimizer')
+                        help='Initialize RGB-D from a binary ODIN1 RGB checkpoint with a fresh optimizer')
     parser.add_argument('--continue_training', action='store_true')
     parser.add_argument('--no_pretrained_backbone', action='store_true',
                         help='Train from scratch without downloading backbone weights')
@@ -117,7 +155,7 @@ def get_argparser():
 
 def get_dataset(opts, config=None):
     config = config or get_preprocess_config(opts.input_channels)
-    train_transform, val_transform = get_transforms(config)
+    train_transform, val_transform = get_transforms(config, keep_cropped_depth=opts.save_val_results)
     keep_metadata = opts.save_val_results or opts.enable_vis
     eval_split = opts.eval_split if opts.test_only else 'validation'
     val_dst = Odin1(opts.data_root, eval_split, val_transform, keep_metadata)
@@ -126,20 +164,45 @@ def get_dataset(opts, config=None):
 
 
 def build_model(opts, pretrained_backbone=False):
-    model = network.modeling.__dict__[opts.model](
-        num_classes=Odin1.num_classes, output_stride=opts.output_stride,
-        pretrained_backbone=pretrained_backbone)
+    num_classes = getattr(opts, 'num_classes', Odin1.num_classes)
+    if num_classes != Odin1.num_classes:
+        raise ValueError('ODIN1 requires exactly %d output classes' % Odin1.num_classes)
+    fusion = fusion_config(opts)
+    build_args = dict(num_classes=num_classes, output_stride=opts.output_stride,
+                      pretrained_backbone=pretrained_backbone)
+    if fusion:
+        model = network.modeling.deeplabv3plus_dual_mobilenet(
+            **build_args, fusion_type=fusion['fusion_type'], se_reduction=fusion['se_reduction'])
+        for backbone in (model.rgb_backbone, model.depth_backbone):
+            utils.set_bn_momentum(backbone, momentum=0.01)
+    else:
+        model = network.modeling.__dict__[opts.model](**build_args)
+        expand_rgb_input(model, opts.input_channels)
+        utils.set_bn_momentum(model.backbone, momentum=0.01)
     if opts.separable_conv and 'plus' in opts.model:
         network.convert_to_separable_conv(model.classifier)
-    expand_rgb_input(model, opts.input_channels)
-    utils.set_bn_momentum(model.backbone, momentum=0.01)
     return model
 
 
-def checkpoint_metadata(opts, config):
+def checkpoint_class_metadata():
     return {
-        'dataset': 'odin1', 'num_classes': Odin1.num_classes,
+        'num_classes': Odin1.num_classes,
         'class_names': list(Odin1.class_names), 'raw_to_train_id': dict(Odin1.raw_to_train_id),
+    }
+
+
+def validate_checkpoint_classes(checkpoint):
+    for key, expected in checkpoint_class_metadata().items():
+        saved = checkpoint.get(key)
+        if saved != expected:
+            raise ValueError('Checkpoint %s mismatch: saved=%r, expected=%r for binary ODIN1' %
+                             (key, saved, expected))
+    return Odin1.num_classes
+
+
+def checkpoint_metadata(opts, config):
+    metadata = {
+        'dataset': 'odin1', **checkpoint_class_metadata(),
         'model': opts.model, 'output_stride': opts.output_stride,
         'separable_conv': opts.separable_conv, 'preprocess_config': config.to_dict(),
         'input_channels': config.input_channels,
@@ -150,24 +213,38 @@ def checkpoint_metadata(opts, config):
                             'statistics': 'training valid pixels after center crop and resize'}
                            if config.input_channels == 4 else None),
     }
+    fusion = fusion_config(opts)
+    if fusion:
+        metadata.update(network_type='dual_branch', **fusion)
+    return metadata
 
 
-def load_checkpoint(path, model, opts, config):
+def read_model_checkpoint(path):
     path = Path(path).expanduser()
     if not path.is_file():
         raise FileNotFoundError('Checkpoint not found: %s' % path)
     checkpoint = torch.load(path, map_location='cpu', weights_only=True)
-    if not isinstance(checkpoint, dict) or 'model_state' not in checkpoint:
+    if not isinstance(checkpoint, dict) or not isinstance(checkpoint.get('model_state'), dict):
         raise ValueError('Expected a project checkpoint with model_state: %s' % path)
+    return checkpoint
+
+
+def load_checkpoint(path, model, opts, config, *, checkpoint=None):
+    if checkpoint is None:
+        checkpoint = read_model_checkpoint(path)
+    validate_checkpoint_classes(checkpoint)
     expected = checkpoint_metadata(opts, config)
-    for key in ('dataset', 'num_classes', 'class_names', 'raw_to_train_id',
-                'model', 'output_stride', 'separable_conv', 'input_channels', 'channel_order',
-                'depth_encoding'):
+    architecture_keys = ('dataset', 'model', 'output_stride', 'separable_conv', 'input_channels',
+                         'channel_order', 'depth_encoding')
+    if opts.model == DUAL_MODEL:
+        architecture_keys += ('network_type', *FUSION_KEYS)
+        missing = [key for key in architecture_keys if key not in checkpoint]
+        if missing:
+            raise ValueError('Dual checkpoint lacks required metadata: %s' % ', '.join(missing))
+    for key in architecture_keys:
         if key in checkpoint and checkpoint[key] != expected[key]:
             raise ValueError('Checkpoint %s mismatch: saved=%r, requested=%r' %
                              (key, checkpoint[key], expected[key]))
-    if 'class_names' not in checkpoint or 'raw_to_train_id' not in checkpoint:
-        print('Checkpoint lacks class metadata; class semantics cannot be verified automatically.')
     saved = checkpoint.get('preprocess_config')
     if config.input_channels == 4:
         if any(key not in checkpoint for key in ('input_channels', 'channel_order', 'depth_encoding')):
@@ -182,26 +259,40 @@ def load_checkpoint(path, model, opts, config):
     try:
         model.load_state_dict(checkpoint['model_state'], strict=True)
     except RuntimeError as error:
-        raise ValueError('Checkpoint does not match the selected three-class model: %s' % error) from error
+        raise ValueError('Checkpoint does not match the selected binary ODIN1 model: %s' % error) from error
     print('Loaded checkpoint: %s' % path)
     return checkpoint
 
 
 def initialize_from_rgb(path, model, opts):
     """Migrate only weights; RGB optimizer/scheduler and best score are never resumed."""
-    checkpoint = torch.load(path, map_location='cpu', weights_only=True)
-    if not isinstance(checkpoint, dict) or 'model_state' not in checkpoint:
-        raise ValueError('Expected a project RGB checkpoint with model_state')
-    # The existing trained RGB file uses the older nested segdata_config schema.
-    metadata = checkpoint.get('segdata_config', checkpoint)
-    for key, expected in (('dataset', 'odin1'), ('model', opts.model),
-                          ('num_classes', Odin1.num_classes), ('output_stride', opts.output_stride),
-                          ('separable_conv', opts.separable_conv),
-                          ('class_names', list(Odin1.class_names)),
-                          ('raw_to_train_id', dict(Odin1.raw_to_train_id))):
-        if key not in metadata or metadata[key] != expected:
-            raise ValueError('RGB checkpoint %s mismatch or missing: %r' % (key, metadata.get(key)))
+    checkpoint = read_model_checkpoint(path)
+    validate_checkpoint_classes(checkpoint)
+    dual = opts.model == DUAL_MODEL
+    source_model = 'deeplabv3plus_mobilenet' if dual else opts.model
+    for key, expected in (('dataset', 'odin1'), ('model', source_model),
+                          ('output_stride', opts.output_stride),
+                          ('separable_conv', opts.separable_conv), ('input_channels', 3)):
+        if checkpoint.get(key) != expected:
+            raise ValueError('RGB checkpoint %s mismatch or missing: %r' % (key, checkpoint.get(key)))
     state = dict(checkpoint['model_state'])
+    if dual:
+        rgb_state = {key.removeprefix('backbone.'): value for key, value in state.items()
+                     if key.startswith('backbone.')}
+        head_state = {key.removeprefix('classifier.'): value for key, value in state.items()
+                      if key.startswith('classifier.')}
+        try:
+            model.rgb_backbone.load_state_dict(rgb_state, strict=True)
+            model.classifier.load_state_dict(head_state, strict=True)
+        except RuntimeError as error:
+            raise ValueError('RGB checkpoint does not match the dual model RGB backbone and head: %s' % error) from error
+        print('Initialized dual RGB backbone and shared head from RGB checkpoint: %s' % path)
+    else:
+        _initialize_front_fusion_weights(model, state, path)
+    print('RGB source preprocessing: %s' % checkpoint.get('preprocess_config'))
+
+
+def _initialize_front_fusion_weights(model, state, path):
     name, conv = input_conv(model)
     key = name + '.weight'
     expected_shape = (conv.out_channels, 3, *conv.kernel_size)
@@ -212,13 +303,43 @@ def initialize_from_rgb(path, model, opts):
     state[key] = expanded
     model.load_state_dict(state, strict=True)
     print('Initialized from RGB checkpoint (fresh optimizer, Depth weights zero): %s' % path)
-    print('RGB source preprocessing: %s; target uses the current main.py configuration.' %
-          metadata.get('preprocess_config', {k: metadata[k] for k in
-                       ('input_size_hw', 'crop_box_ltrb', 'normalization') if k in metadata}))
+
+
+def dual_resume_config(opts, batches_per_epoch):
+    config = {key: getattr(opts, key) for key in
+              ('lr', 'lr_policy', 'total_itrs', 'weight_decay', 'loss_type', 'batch_size')}
+    if opts.lr_policy == 'step':
+        config['step_size'] = opts.step_size
+    config['batches_per_epoch'] = batches_per_epoch
+    return config
+
+
+def checkpoint_filename(kind, opts, config):
+    fusion = fusion_config(opts)
+    if fusion:
+        mode = fusion['fusion_type']
+        suffix = '_add_high' if mode == 'add' else '_seadd_high_r%d' % fusion['se_reduction']
+    else:
+        suffix = '_rgbd4' if config.input_channels == 4 else ''
+    return '%s_%s_odin1%s_os%d_%dcls.pth' % (kind, opts.model, suffix, opts.output_stride, Odin1.num_classes)
 
 
 def optimizer_groups(model, lr):
     raw = model.module if isinstance(model, nn.DataParallel) else model
+    if isinstance(raw, DualBranchDeepLabV3Plus):
+        depth_stem = list(raw.depth_backbone.low_level_features[0][0].parameters())
+        stem_ids = {id(param) for param in depth_stem}
+        groups = [
+            {'name': 'rgb_backbone', 'params': list(raw.rgb_backbone.parameters()), 'lr': lr * 0.1},
+            {'name': 'depth_backbone', 'params': [param for param in raw.depth_backbone.parameters()
+                                                  if id(param) not in stem_ids], 'lr': lr * 0.1},
+            {'name': 'depth_stem', 'params': depth_stem, 'lr': lr},
+            {'name': 'classifier', 'params': list(raw.classifier.parameters()), 'lr': lr},
+        ]
+        if raw.high_fusion is not None:
+            groups.append({'name': 'high_fusion', 'params': list(raw.high_fusion.parameters()), 'lr': lr})
+        return groups
+
     _, stem = input_conv(raw)
     if stem.in_channels == 3:
         return [{'params': list(raw.backbone.parameters()), 'lr': lr * 0.1},
@@ -240,8 +361,8 @@ def validate(opts, model, loader, device, metrics, ret_samples_ids=None):
         for batch_index, batch in enumerate(tqdm(loader, desc=loader.dataset.split)):
             images, labels = batch[:2]
             outputs = model(images.to(device, dtype=torch.float32))
-            if outputs.shape[1] != Odin1.num_classes or outputs.shape[-2:] != labels.shape[-2:]:
-                raise ValueError('Model output and three-class label shape mismatch')
+            if outputs.shape != (labels.shape[0], Odin1.num_classes, *labels.shape[1:]):
+                raise ValueError('Model output and binary ODIN1 label shape mismatch')
             preds = outputs.argmax(1).cpu().numpy()
             metrics.update(labels.numpy(), preds)
             selected = ret_samples_ids is not None and batch_index in ret_samples_ids
@@ -255,6 +376,8 @@ def validate(opts, model, loader, device, metrics, ret_samples_ids=None):
                                            metadata['cropped_target'][j].numpy())
                     sid = metadata['sample_id'][j]
                     if opts.save_val_results:
+                        if 'cropped_depth' in metadata:
+                            visuals['depth'] = metadata['cropped_depth'][j].numpy().astype(np.uint16)
                         save_sample_results(Path(opts.results_dir) / loader.dataset.split, sid, visuals,
                                             loader.dataset.mask_gray_values)
                     if selected and j == 0:
@@ -265,14 +388,23 @@ def validate(opts, model, loader, device, metrics, ret_samples_ids=None):
 def report_score(score, config):
     h, w = config.input_size_hw
     print('Metric resolution WH: %dx%d' % (w, h))
-    print(StreamSegMetrics.to_str(score))
-    for class_id, name in enumerate(Odin1.class_names):
-        print('Class %d (%s) IoU: %.6f' % (class_id, name, score['Class IoU'][class_id]))
+    mean_iou = score['Mean IoU']
+    print('Mean IoU: %s' % (f'{mean_iou:.6f}' if np.isfinite(mean_iou) else 'N/A'))
+    class_pixels = (score['Non-traversable Pixels'], score['Traversable Pixels'])
+    for class_id, (name, pixels) in enumerate(zip(Odin1.class_names, class_pixels)):
+        iou = score['Class IoU'][class_id]
+        print('Class %d (%s) IoU: %s (%d ground-truth pixels)' % (
+            class_id, name, f'{iou:.6f}' if np.isfinite(iou) else 'N/A', pixels))
+    rate = score['Non-traversable Error Rate']
+    print('Non-traversable Error Rate: %s (%d/%d pixels)' % (
+        f'{rate:.6f}' if np.isfinite(rate) else 'N/A',
+        score['Non-traversable Errors'], score['Non-traversable Pixels']))
 
 
 def main():
     parser = get_argparser()
     opts = parser.parse_args()
+    dual = opts.model == DUAL_MODEL
     for key in ('batch_size', 'val_batch_size', 'total_itrs', 'step_size', 'print_interval', 'val_interval'):
         if getattr(opts, key) <= 0:
             parser.error('%s must be positive' % key)
@@ -286,8 +418,17 @@ def main():
         parser.error('RGB checkpoint not found: %s' % opts.init_rgb_ckpt)
     if opts.ckpt and not Path(opts.ckpt).is_file():
         parser.error('Checkpoint not found: %s' % opts.ckpt)
+    if dual and opts.init_rgb_ckpt and opts.no_pretrained_backbone:
+        parser.error('Dual --init_rgb_ckpt uses ImageNet initialization for the Depth backbone')
     if not opts.test_only and opts.batch_size < 2:
         parser.error('Training batch_size must be at least 2 for the existing ASPP BatchNorm')
+    try:
+        checkpoint = read_model_checkpoint(opts.ckpt) if opts.ckpt else None
+        if checkpoint is not None:
+            validate_checkpoint_classes(checkpoint)
+        vars(opts).update(fusion_config(opts, checkpoint))
+    except ValueError as error:
+        parser.error(str(error))
     os.environ['CUDA_VISIBLE_DEVICES'] = opts.gpu_id
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     torch.manual_seed(opts.random_seed)
@@ -305,10 +446,12 @@ def main():
                                  num_workers=opts.num_workers)
     print('odin1 %s: %d samples' % (val_dst.split, len(val_dst)))
     model = build_model(opts, pretrained_backbone=(
-        not opts.test_only and not opts.ckpt and not opts.init_rgb_ckpt and not opts.no_pretrained_backbone))
+        not opts.test_only and not opts.ckpt and not opts.no_pretrained_backbone
+        and (dual or not opts.init_rgb_ckpt)))
     if opts.init_rgb_ckpt:
         initialize_from_rgb(opts.init_rgb_ckpt, model, opts)
-    checkpoint = load_checkpoint(opts.ckpt, model, opts, config) if opts.ckpt else None
+    if checkpoint is not None:
+        load_checkpoint(opts.ckpt, model, opts, config, checkpoint=checkpoint)
     model.to(device)
     if device.type == 'cuda' and torch.cuda.device_count() > 1:
         model = nn.DataParallel(model)
@@ -331,21 +474,30 @@ def main():
                                    num_workers=opts.num_workers, drop_last=True)
     if len(train_loader) == 0:
         parser.error('batch_size exceeds training sample count; reduce --batch_size')
+    run_config = dual_resume_config(opts, len(train_loader)) if dual else None
     optimizer = torch.optim.SGD(optimizer_groups(model, opts.lr),
                                 lr=opts.lr, momentum=0.9, weight_decay=opts.weight_decay)
     scheduler = (utils.PolyLR(optimizer, opts.total_itrs, power=0.9) if opts.lr_policy == 'poly'
                  else torch.optim.lr_scheduler.StepLR(optimizer, opts.step_size, gamma=0.1))
-    criterion = (utils.FocalLoss(ignore_index=255, size_average=True) if opts.loss_type == 'focal_loss'
-                 else nn.CrossEntropyLoss(ignore_index=255))
-    cur_itrs, cur_epochs, best_score = 0, 0, 0.0
+    criterion = (utils.FocalLoss(ignore_index=Odin1.ignore_index, size_average=True)
+                 if opts.loss_type == 'focal_loss' else nn.CrossEntropyLoss(ignore_index=Odin1.ignore_index))
+    cur_itrs, cur_epochs, best_score = 0, 0, float('-inf')
+    rgb_initialization = str(Path(opts.init_rgb_ckpt).resolve()) if opts.init_rgb_ckpt else None
     if opts.continue_training:
         for key in ('optimizer_state', 'scheduler_state', 'cur_itrs', 'best_score'):
             if key not in checkpoint:
                 raise ValueError('Checkpoint cannot resume training: missing %s' % key)
+        if dual and checkpoint.get('resume_config') != run_config:
+            raise ValueError('Dual checkpoint resume_config mismatch: saved=%r, requested=%r' %
+                             (checkpoint.get('resume_config'), run_config))
         optimizer.load_state_dict(checkpoint['optimizer_state'])
         scheduler.load_state_dict(checkpoint['scheduler_state'])
         cur_itrs, best_score = int(checkpoint['cur_itrs']), float(checkpoint['best_score'])
         cur_epochs = int(checkpoint.get('cur_epochs', 0))
+        rgb_initialization = checkpoint.get('rgb_initialization')
+        if cur_itrs >= opts.total_itrs:
+            print('Checkpoint already reached the configured %d iterations.' % opts.total_itrs)
+            return
     del checkpoint
     checkpoint_dir = PROJECT_ROOT / 'checkpoints'
     checkpoint_dir.mkdir(exist_ok=True)
@@ -356,10 +508,11 @@ def main():
         payload.update(cur_itrs=int(cur_itrs), cur_epochs=int(cur_epochs), best_score=float(best_score),
                        model_state=raw_model.state_dict(), optimizer_state=optimizer.state_dict(),
                        scheduler_state=scheduler.state_dict())
-        if opts.init_rgb_ckpt:
-            payload['rgb_initialization'] = str(Path(opts.init_rgb_ckpt).resolve())
-        suffix = '_rgbd4' if config.input_channels == 4 else ''
-        path = checkpoint_dir / ('%s_%s_odin1%s_os%d.pth' % (kind, opts.model, suffix, opts.output_stride))
+        if rgb_initialization:
+            payload['rgb_initialization'] = rgb_initialization
+        if dual:
+            payload['resume_config'] = run_config
+        path = checkpoint_dir / checkpoint_filename(kind, opts, config)
         torch.save(payload, path)
         print('Model saved: %s' % path)
 
@@ -383,7 +536,7 @@ def main():
                 print('Epoch %d, iteration %d/%d, loss %.6f' %
                       (cur_epochs, cur_itrs, opts.total_itrs, interval_loss / interval_count))
                 interval_loss, interval_count = 0.0, 0
-            if cur_itrs % opts.val_interval == 0:
+            if cur_itrs % opts.val_interval == 0 or cur_itrs == opts.total_itrs:
                 score = evaluate()
                 if score['Mean IoU'] > best_score:
                     best_score = float(score['Mean IoU'])
@@ -395,7 +548,6 @@ def main():
                 model.train()
             if cur_itrs >= opts.total_itrs:
                 break
-    save_ckpt('latest')
 
 
 if __name__ == '__main__':

@@ -27,7 +27,7 @@ class StreamSegMetrics(_StreamMetrics):
     """
     def __init__(self, n_classes):
         self.n_classes = n_classes
-        self.confusion_matrix = np.zeros((n_classes, n_classes))
+        self.reset()
 
     def update(self, label_trues, label_preds):
         for lt, lp in zip(label_trues, label_preds):
@@ -61,25 +61,34 @@ class StreamSegMetrics(_StreamMetrics):
             - fwavacc
         """
         hist = self.confusion_matrix
-        acc = np.diag(hist).sum() / hist.sum()
-        acc_cls = np.diag(hist) / hist.sum(axis=1)
-        acc_cls = np.nanmean(acc_cls)
-        iu = np.diag(hist) / (hist.sum(axis=1) + hist.sum(axis=0) - np.diag(hist))
-        mean_iu = np.nanmean(iu)
-        freq = hist.sum(axis=1) / hist.sum()
-        fwavacc = (freq[freq > 0] * iu[freq > 0]).sum()
-        cls_iu = dict(zip(range(self.n_classes), iu))
-
-        return {
-                "Overall Acc": acc,
-                "Mean Acc": acc_cls,
-                "FreqW Acc": fwavacc,
-                "Mean IoU": mean_iu,
-                "Class IoU": cls_iu,
-            }
+        true_pixels = hist.sum(axis=1)
+        correct_pixels = hist.diagonal()
+        total_pixels = true_pixels.sum()
+        present = true_pixels > 0
+        union = true_pixels + hist.sum(axis=0) - correct_pixels
+        defined_iou = union > 0
+        iou = np.full(self.n_classes, np.nan)
+        iou[defined_iou] = correct_pixels[defined_iou] / union[defined_iou]
+        results = {
+            'Overall Acc': correct_pixels.sum() / total_pixels if total_pixels else np.nan,
+            'Mean Acc': (correct_pixels[present] / true_pixels[present]).mean() if total_pixels else np.nan,
+            'FreqW Acc': np.dot(true_pixels[present], iou[present]) / total_pixels if total_pixels else np.nan,
+            'Mean IoU': iou[defined_iou].mean() if defined_iou.any() else np.nan,
+            'Class IoU': dict(enumerate(iou)),
+        }
+        if self.n_classes == 2:
+            false_traversable = int(hist[0, 1])
+            non_traversable = int(true_pixels[0])
+            results.update({
+                'Non-traversable Error Rate': false_traversable / non_traversable if non_traversable else np.nan,
+                'Non-traversable Errors': false_traversable,
+                'Non-traversable Pixels': non_traversable,
+                'Traversable Pixels': int(true_pixels[1]),
+            })
+        return results
         
     def reset(self):
-        self.confusion_matrix = np.zeros((self.n_classes, self.n_classes))
+        self.confusion_matrix = np.zeros((self.n_classes, self.n_classes), dtype=np.int64)
 
 class AverageMeter(object):
     """Computes average values"""

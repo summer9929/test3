@@ -16,6 +16,6 @@ class FocalLoss(nn.Module):
         pt = torch.exp(-ce_loss)
         focal_loss = self.alpha * (1-pt)**self.gamma * ce_loss
         if self.size_average:
-            return focal_loss.mean()
+            return focal_loss.sum() / targets.ne(self.ignore_index).sum().clamp_min(1)
         else:
             return focal_loss.sum()

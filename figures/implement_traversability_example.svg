@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="425" viewBox="0 0 1000 425" role="img" aria-labelledby="title description">
+  <title id="title">机具正下方的可通行性标注示例</title>
+  <desc id="description">并排对比两种标注情况。左图机具与车轮为不可通行，下面边界未知的机耕道路面为待复核。右图经核实的净空不足区域为不可通行，仍有疑问的外缘为待复核。道路在机具影响范围之外且已确认通行时为可通行。图形不对应原画面的精确像素边界。</desc>
+  <defs>
+    <pattern id="review" width="10" height="10" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+      <rect width="10" height="10" fill="#fff4d8"/>
+      <path d="M0 0v10" stroke="#b77a15" stroke-width="3"/>
+    </pattern>
+    <g id="scene">
+      <rect x="18" y="22" width="414" height="146" rx="9" fill="#eff3f7"/>
+      <path d="M18 124H432V159a9 9 0 0 1-9 9H27a9 9 0 0 1-9-9Z" fill="#d0ebd8"/>
+      <path d="M18 124h414" stroke="#697f85" stroke-width="1.5"/>
+      <path d="M55 140h343" stroke="#697f85" stroke-width="2" stroke-opacity=".35" stroke-dasharray="8 5"/>
+      <path d="M160 59h125l36-25h34v36h-39l-22 32H160Z" fill="#d65052" stroke="#8d2930" stroke-width="2" stroke-linejoin="round"/>
+      <circle cx="367" cy="96" r="28" fill="#d65052" stroke="#8d2930" stroke-width="2"/>
+      <text x="215" y="84" text-anchor="middle" fill="white" font-size="18" font-weight="700">机具本体</text>
+    </g>
+  </defs>
+  <rect width="1000" height="425" fill="#fff"/>
+  <g font-family="Microsoft YaHei, Noto Sans CJK SC, SimHei, sans-serif" fill="#202d3b">
+    <text x="24" y="40" font-size="27" font-weight="700">机具正下方的可通行性标注示例</text>
+    <text x="24" y="67" font-size="16" fill="#4a5a68">侧视示意 · 区域边界需用现场证据核实</text>
+    <g transform="translate(24 87)">
+      <rect width="462" height="239" rx="13" fill="#fff" stroke="#cdd8e1" stroke-width="1.5"/>
+      <text x="18" y="34" font-size="20" font-weight="700">A　已知不能钻过，边界待核实</text>
+      <g transform="translate(5 43)">
+        <use href="#scene"/>
+        <path d="M137 125h185l28 42H112Z" fill="url(#review)" stroke="#ad761e" stroke-width="2" stroke-dasharray="6 4"/>
+        <text x="229" y="151" text-anchor="middle" font-size="17" font-weight="700">下方路面待核实</text>
+      </g>
+    </g>
+    <g transform="translate(514 87)">
+      <rect width="462" height="239" rx="13" fill="#fff" stroke="#cdd8e1" stroke-width="1.5"/>
+      <text x="18" y="34" font-size="20" font-weight="700">B　核实净空和地面范围后</text>
+      <g transform="translate(5 43)">
+        <use href="#scene"/>
+        <path d="M137 125h185l28 42H112Z" fill="url(#review)" stroke="#ad761e" stroke-width="2" stroke-dasharray="6 4"/>
+        <path d="M164 125h132l10 42H145Z" fill="#d65052" stroke="#8d2930" stroke-width="2"/>
+        <text x="227" y="151" text-anchor="middle" fill="white" font-size="17" font-weight="700">净空不足</text>
+      </g>
+    </g>
+    <rect x="24" y="346" width="25" height="18" rx="3" fill="#d65052" stroke="#8d2930"/>
+    <text x="58" y="361" font-size="16">不可通行</text>
+    <rect x="161" y="346" width="25" height="18" rx="3" fill="url(#review)" stroke="#ad761e"/>
+    <text x="195" y="361" font-size="16">待核实，暂不作训练真值</text>
+    <rect x="400" y="346" width="25" height="18" rx="3" fill="#d0ebd8" stroke="#448164"/>
+    <text x="434" y="361" font-size="16">机具影响范围外且已确认可通行</text>
+    <text x="24" y="397" font-size="16" fill="#4a5a68">机具投影和净空决定标注边界。阴影可以落在可通行路面上。</text>
+  </g>
+</svg>

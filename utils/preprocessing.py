@@ -56,15 +56,21 @@ def validate_depth(raw):
                          (raw.dtype, raw.shape))
 
 
-def resize_depth(raw, config):
-    """Exactly the RGB center crop, then nearest sampling; never scale distances."""
+def _crop_and_resize_depth(raw, config):
     validate_depth(raw)
     if raw.shape != config.source_size_hw:
         raise ValueError('Depth source HW %s differs from RGB source HW %s' %
                          (raw.shape, config.source_size_hw))
     box = ExtCenterCrop(config.crop_size_hw).get_box(config.source_size_hw[::-1])
-    return np.array(Image.fromarray(raw).crop(box).resize(
-        config.input_size_hw[::-1], Image.Resampling.NEAREST), copy=True)
+    cropped = Image.fromarray(raw).crop(box)
+    resized = cropped.resize(config.input_size_hw[::-1], Image.Resampling.NEAREST)
+    return cropped, np.array(resized, copy=True)
+
+
+def resize_depth(raw, config):
+    """Exactly the RGB center crop, then nearest sampling; never scale distances."""
+    _, resized = _crop_and_resize_depth(raw, config)
+    return resized
 
 
 def normalize_depth(raw, config):
@@ -90,10 +96,11 @@ def get_geometry(config):
 class SegmentationPreprocessor:
     """Apply main's crop and input stages, optionally keeping full-size pixels."""
 
-    def __init__(self, config, crop_transform, input_transform):
+    def __init__(self, config, crop_transform, input_transform, *, keep_cropped_depth=False):
         self.config = config
         self.crop_transform = crop_transform
         self.input_transform = input_transform
+        self.keep_cropped_depth = keep_cropped_depth
 
     def __call__(self, image, target=None, return_metadata=False, *, depth=None):
         if image.size != self.config.source_size_hw[::-1]:
@@ -104,10 +111,12 @@ class SegmentationPreprocessor:
         if target is not None and image.size != target.size:
             raise ValueError('Image WH %s and label WH %s differ' % (image.size, target.size))
         depth_tensor = None
+        cropped_depth = None
         if self.config.input_channels == 4:
             if depth is None:
                 raise ValueError('RGB-D input requires a paired depth image')
-            depth_tensor = normalize_depth(resize_depth(depth, self.config), self.config)
+            cropped_depth, resized_depth = _crop_and_resize_depth(depth, self.config)
+            depth_tensor = normalize_depth(resized_depth, self.config)
         image, target = self.crop_transform(image, target)
         metadata = None
         if return_metadata:
@@ -115,6 +124,9 @@ class SegmentationPreprocessor:
                         'geometry': get_geometry(self.config)}
             if target is not None:
                 metadata['cropped_target'] = np.array(target, dtype=np.uint8, copy=True)
+            if self.keep_cropped_depth and cropped_depth is not None:
+                # int32 preserves all raw values and uses a widely supported DataLoader dtype.
+                metadata['cropped_depth'] = np.array(cropped_depth, dtype=np.int32, copy=True)
         image, target = self.input_transform(image, target)
         if depth_tensor is not None:
             if image.shape[-2:] != depth_tensor.shape[-2:]:

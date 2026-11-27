@@ -7,10 +7,6 @@ import numpy as np
 ROOT = r"E:\Axiangmu\DeepLabV3Plus-Pytorch-master\segdataodin"
 OUT = r"E:\Axiangmu\DeepLabV3Plus-Pytorch-master\wkb\audit_20261124"
 
-CMAP = np.array([(220, 50, 50), (60, 140, 240), (40, 200, 60)], np.uint8)  # 0 imp, 128 sky, 255 pass
-RAW2ID = {0: 0, 128: 1, 255: 2}
-
-
 def load(split, sid):
     rgb = Image.open(os.path.join(ROOT, split, 'image_data', sid + '.png')).convert('RGB')
     gt = np.array(Image.open(os.path.join(ROOT, split, 'gt_image', sid + '.png')))
@@ -18,11 +14,9 @@ def load(split, sid):
     return np.array(rgb), gt, dep
 
 
-def colorize_gt(gt):
-    ids = np.zeros_like(gt, dtype=np.uint8)
-    for k, v in RAW2ID.items():
-        ids[gt == k] = v
-    return CMAP[ids]
+def display_gt(gt):
+    """Display the stored grayscale pixels in the RGB montage."""
+    return np.repeat(gt[..., None], 3, axis=-1)
 
 
 def colorize_depth(dep, vmax=None):
@@ -87,7 +81,7 @@ def main():
     rows = []
     for split, sid in samples:
         rgb, gt, dep = load(split, sid)
-        r1 = band([shrink(rgb), shrink(colorize_gt(gt)), shrink(colorize_depth(dep)),
+        r1 = band([shrink(rgb), shrink(display_gt(gt)), shrink(colorize_depth(dep)),
                    shrink(edge_overlay(rgb, dep))])
         rows.append(r1)
     Image.fromarray(stack(rows)).save(os.path.join(OUT, 'fig01_montage.png'))
@@ -99,7 +93,7 @@ def main():
     c_rgb = rgb[box[1]:box[3], box[0]:box[2]]
     c_gt = gt[box[1]:box[3], box[0]:box[2]]
     c_dep = dep[box[1]:box[3], box[0]:box[2]]
-    Image.fromarray(stack([band([shrink(c_rgb), shrink(colorize_gt(c_gt)), shrink(colorize_depth(c_dep)),
+    Image.fromarray(stack([band([shrink(c_rgb), shrink(display_gt(c_gt)), shrink(colorize_depth(c_dep)),
                                  shrink(edge_overlay(c_rgb, c_dep))])])).save(
         os.path.join(OUT, 'fig02_crop.png'))
     print('wrote fig02_crop.png', c_rgb.shape)

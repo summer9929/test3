@@ -1,11 +1,9 @@
 """Contract checks with unittest; synthetic checkpoints are NOT accuracy evaluation."""
 
 import contextlib
-from copy import deepcopy
 import hashlib
 import io
 from pathlib import Path
-import shutil
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -21,8 +19,10 @@ from datasets import Odin1
 import main
 from metrics import StreamSegMetrics
 import predict
+from tests.odin1_fixtures import SPLIT_COUNTS, write_odin1
+from utils import FocalLoss
 from utils import ext_transforms as et
-from utils.preprocessing import get_geometry, restore_mask
+from utils.preprocessing import restore_mask
 from utils.seg_visualization import make_visuals, save_sample_results
 
 
@@ -32,9 +32,11 @@ class Odin1PipelineTests(unittest.TestCase):
         torch.set_num_threads(2)
         cls.config = main.get_preprocess_config(3)
         cls.train_transform, cls.val_transform = main.get_transforms(cls.config)
-        cls.root = main.PROJECT_ROOT / 'segdataodin'
+        temp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(temp.cleanup)
+        cls.root = write_odin1(temp.name, cls.config.source_size_hw, include_depth=False)
 
-    def test_all_real_samples(self):
+    def test_binary_samples_across_all_splits(self):
         counts, all_ids = {}, set()
         for split in Odin1.splits:
             dataset = Odin1(self.root, split, self.val_transform)
@@ -47,23 +49,41 @@ class Odin1PipelineTests(unittest.TestCase):
                 self.assertEqual(image.dtype, torch.float32)
                 self.assertEqual(target.dtype, torch.int64)
                 self.assertTrue(torch.isfinite(image).all())
-                self.assertLessEqual(set(target.unique().tolist()), {0, 1, 2})
-        self.assertEqual(counts, {'training': 18, 'validation': 6, 'testing': 1})
+                self.assertEqual(target.unique().tolist(), [0, 1])
+        self.assertEqual(counts, dict(SPLIT_COUNTS))
 
     def test_raw_label_mapping_and_rejection(self):
-        raw = np.array([[0, 255, 128]], dtype=np.uint8)
-        np.testing.assert_array_equal(Odin1.encode_target(raw), [[0, 1, 2]])
-        np.testing.assert_array_equal(raw, [[0, 255, 128]])
-        with self.assertRaisesRegex(ValueError, 'Unexpected'):
-            Odin1.encode_target(np.array([[42]], dtype=np.uint8))
-        np.testing.assert_array_equal(Odin1.decode_target(np.array([0, 1, 2])),
-                                      [[220, 50, 50], [40, 200, 60], [60, 140, 240]])
+        self.assertEqual(Odin1.num_classes, 2)
+        self.assertEqual(Odin1.class_names, ('非可通行', '可通行'))
+        raw = np.array([[0, 255]], dtype=np.uint8)
+        np.testing.assert_array_equal(Odin1.encode_target(raw), [[0, 1]])
+        np.testing.assert_array_equal(raw, [[0, 255]])
+        for value in (1, 42, 128):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, str(value)):
+                Odin1.encode_target(np.array([[0, value, 255]], dtype=np.uint8))
+        np.testing.assert_array_equal(Odin1.decode_target(np.array([0, 1])),
+                                      [[220, 50, 50], [40, 200, 60]])
+        with self.assertRaises(ValueError):
+            Odin1.decode_target(np.array([2]))
+
+    def test_dataset_rejects_unsupported_annotation_formats_and_values(self):
+        height, width = self.config.source_size_hw
+        with tempfile.TemporaryDirectory() as folder:
+            root = write_odin1(folder, self.config.source_size_hw, (('testing', 1),),
+                               include_depth=False)
+            path = root / 'testing/gt_image/testing_0.png'
+            dataset = Odin1(root, 'testing', self.val_transform)
+            for mode, value in (('P', 0), ('RGB', 0), ('L', 128)):
+                with self.subTest(mode=mode):
+                    Image.new(mode, (width, height), value).save(path)
+                    with self.assertRaisesRegex(ValueError, 'testing_0'):
+                        dataset[0]
 
     def test_crop_geometry_and_three_stage_tensor_identity(self):
         h, w = self.config.source_size_hw
         yy, xx = np.indices((h, w))
         rgb = np.stack((xx % 256, yy % 256, (xx + yy) % 256), -1).astype(np.uint8)
-        target = ((xx // 50 + yy // 40) % 3).astype(np.uint8)
+        target = ((xx // 50 + yy // 40) % 2).astype(np.uint8)
         pil, label = Image.fromarray(rgb), Image.fromarray(target)
         train_image, train_target = self.train_transform(pil, label)
         val_image, val_target, metadata = self.val_transform(pil, label, return_metadata=True)
@@ -101,37 +121,78 @@ class Odin1PipelineTests(unittest.TestCase):
         self.assertEqual(np.array(target)[-1, -1], 255)
         self.assertEqual(et.ExtPad(diviser=4)(image)[0].size, (8, 4))
 
+    def test_binary_losses_ignore_padding(self):
+        for criterion in (torch.nn.CrossEntropyLoss(ignore_index=255), FocalLoss(gamma=2, ignore_index=255)):
+            with self.subTest(loss=type(criterion).__name__):
+                logits = torch.tensor([[[[2., -1., 4.]], [[-1., 2., -4.]]]], requires_grad=True)
+                target = torch.tensor([[[0, 1, 255]]])
+                expected = criterion(logits[..., :2].detach(), target[..., :2])
+                actual = criterion(logits, target)
+                torch.testing.assert_close(actual, expected)
+                actual.backward()
+                self.assertEqual(torch.count_nonzero(logits.grad[..., -1]).item(), 0)
+                self.assertGreater(torch.count_nonzero(logits.grad[..., :2]).item(), 0)
+
+    def test_binary_metrics_ignore_padding_and_report_missing_class(self):
+        metrics = StreamSegMetrics(2)
+        metrics.update(np.array([[0, 0, 1, 1, 255]]), np.array([[0, 1, 1, 1, 1]]))
+        np.testing.assert_array_equal(metrics.confusion_matrix, [[1, 1], [0, 2]])
+        score = metrics.get_results()
+        self.assertAlmostEqual(score['Class IoU'][0], 0.5)
+        self.assertAlmostEqual(score['Class IoU'][1], 2 / 3)
+        self.assertAlmostEqual(score['Mean IoU'], (0.5 + 2 / 3) / 2)
+        self.assertEqual(score['Non-traversable Errors'], 1)
+        self.assertEqual(score['Non-traversable Pixels'], 2)
+        self.assertAlmostEqual(score['Non-traversable Error Rate'], 0.5)
+
+        metrics.reset()
+        metrics.update(np.array([[1, 255]]), np.array([[1, 0]]))
+        score = metrics.get_results()
+        self.assertTrue(np.isnan(score['Class IoU'][0]))
+        self.assertTrue(np.isnan(score['Non-traversable Error Rate']))
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            main.report_score(score, self.config)
+        self.assertIn('Non-traversable Error Rate: N/A (0/0 pixels)', output.getvalue())
+
     def test_visualization_formula_restoration_and_five_files(self):
-        pred = np.tile(np.array([0, 1, 2], np.uint8), (2, 1))
-        image = np.full((4, 6, 3), 100, np.uint8)
+        pred = np.tile(np.array([0, 1], np.uint8), (2, 1))
+        image = np.full((4, 4, 3), 100, np.uint8)
         target = np.repeat(np.repeat(pred, 2, 0), 2, 1)
         visuals = make_visuals(image, pred, Odin1.decode_target, target)
         self.assertEqual(set(visuals), {'image', 'pred_id', 'overlay', 'target_id', 'target_color'})
         np.testing.assert_array_equal(visuals['pred_id'], target)
         np.testing.assert_array_equal(visuals['overlay'][0, ::2],
-                                      [[148, 80, 80], [76, 140, 84], [84, 116, 156]])
+                                      [[148, 80, 80], [76, 140, 84]])
         with tempfile.TemporaryDirectory() as folder:
             save_sample_results(folder, 'sample', visuals, Odin1.mask_gray_values)
             self.assertEqual(len(list(Path(folder).glob('*.png'))), 5)
             self.assertFalse((Path(folder) / 'sample_pred_color.png').exists())
             for path in Path(folder).glob('*.png'):
                 with Image.open(path) as saved:
-                    self.assertEqual(saved.size, (6, 4))
+                    self.assertEqual(saved.size, (4, 4))
                     np.testing.assert_array_equal(np.array(saved), visuals[path.stem[7:]])
                     if path.stem in ('sample_pred_id', 'sample_target_id'):
                         self.assertEqual(saved.mode, 'P')
                         np.testing.assert_array_equal(
                             np.array(saved.convert('L')),
-                            np.array([[0, 0, 255, 255, 128, 128]] * 4, dtype=np.uint8))
+                            np.array([[0, 0, 255, 255]] * 4, dtype=np.uint8))
 
     def test_calibration_projection_and_original_preservation(self):
-        source = self.root / 'calib.yaml'
-        before = hashlib.sha256(source.read_bytes()).hexdigest()
-        original = yaml.safe_load(source.read_text(encoding='utf-8'))
+        height, width = self.config.source_size_hw
+        original = {
+            'cam_num': 1,
+            'Tcl_0': np.eye(4).tolist(),
+            'cam_0': {
+                'cam_model': 'FishPoly', 'image_width': width, 'image_height': height,
+                'u0': 816.25, 'v0': 657.75, 'A11': 671.0, 'A12': 0.125, 'A22': 672.0,
+                'k2': 0.1, 'k3': -0.1, 'k4': 0.02, 'k5': 0.03, 'k6': 0.04, 'k7': 0.05,
+                'p1': 0.001, 'p2': 0.002,
+            },
+        }
         crop = calibseg.derive_calibration(original, self.config)
         net = calibseg.derive_calibration(original, self.config, True)
-        self.assertAlmostEqual(crop['cam_0']['u0'], 656.1257953104363)
-        self.assertAlmostEqual(crop['cam_0']['v0'], 553.6595263441989)
+        self.assertAlmostEqual(crop['cam_0']['u0'], 656.25)
+        self.assertAlmostEqual(crop['cam_0']['v0'], 553.75)
         for derived, shift, scale in ((crop, (160, 104), 1.0), (net, (160, 104), 0.5)):
             self.assertEqual(derived['Tcl_0'], original['Tcl_0'])
             for key in ('k2', 'k3', 'k4', 'k5', 'k6', 'k7', 'p1', 'p2'):
@@ -143,10 +204,13 @@ class Odin1PipelineTests(unittest.TestCase):
                 actual = [b['A11']*x + b['A12']*y + b['u0'], b['A22']*y + b['v0']]
                 np.testing.assert_allclose(actual, expected, atol=1e-10)
         with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / 'calib.yaml'
+            source.write_text(yaml.safe_dump(original), encoding='utf-8')
+            before = hashlib.sha256(source.read_bytes()).hexdigest()
             paths = calibseg.export_calibrations(source, folder, self.config)
             self.assertEqual([p.name for p in paths], ['calib_1280x1088.yaml', 'calib_640x544.yaml'])
             self.assertEqual(yaml.safe_load(paths[1].read_text())['cam_0']['image_width'], 640)
-        self.assertEqual(hashlib.sha256(source.read_bytes()).hexdigest(), before)
+            self.assertEqual(hashlib.sha256(source.read_bytes()).hexdigest(), before)
 
     def test_pairing_and_depth_is_optional(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -164,7 +228,9 @@ class Odin1PipelineTests(unittest.TestCase):
                 Odin1(root, 'testing', self.val_transform)
 
     def test_eval_split_and_no_training_dataset(self):
-        opts = main.get_argparser().parse_args(['--test_only', '--eval_split', 'testing', '--input_channels', '3'])
+        opts = main.get_argparser().parse_args([
+            '--test_only', '--eval_split', 'testing', '--input_channels', '3', '--data_root', str(self.root),
+        ])
         train, test = main.get_dataset(opts, self.config)
         self.assertIsNone(train)
         self.assertEqual(test.split, 'testing')
@@ -198,21 +264,14 @@ class Odin1PipelineTests(unittest.TestCase):
             def __init__(self):
                 super().__init__()
                 self.backbone = torch.nn.Conv2d(3, 2, 1)
-                self.classifier = torch.nn.Conv2d(2, 3, 1)
+                self.classifier = torch.nn.Conv2d(2, 2, 1)
 
             def forward(self, images):
                 return self.classifier(self.backbone(images))
 
         with tempfile.TemporaryDirectory() as folder:
             folder = Path(folder)
-            root = folder / 'data'
-            for split, count in (('training', 2), ('validation', 1)):
-                for category in ('image_data', 'gt_image'):
-                    dest = root / split / category
-                    dest.mkdir(parents=True)
-                    for path in sorted((self.root / split / category).glob('*.png'))[:count]:
-                        shutil.copyfile(path, dest / path.name)
-            args = ['main.py', '--input_channels', '3', '--data_root', str(root), '--batch_size', '2',
+            args = ['main.py', '--input_channels', '3', '--data_root', str(self.root), '--batch_size', '2',
                     '--val_batch_size', '1', '--num_workers', '0', '--val_interval', '1',
                     '--print_interval', '1', '--no_pretrained_backbone', '--lr_policy', 'step']
             with patch.object(main, 'PROJECT_ROOT', folder), \
@@ -221,7 +280,7 @@ class Odin1PipelineTests(unittest.TestCase):
                     contextlib.redirect_stdout(io.StringIO()):
                 with patch('sys.argv', args + ['--total_itrs', '1']):
                     main.main()
-                ckpt = folder / 'checkpoints/latest_deeplabv3plus_mobilenet_odin1_os16.pth'
+                ckpt = folder / 'checkpoints/latest_deeplabv3plus_mobilenet_odin1_os16_2cls.pth'
                 first = torch.load(ckpt, weights_only=True)
                 self.assertEqual(first['cur_itrs'], 1)
                 self.assertIs(type(first['best_score']), float)
@@ -242,12 +301,14 @@ class Odin1PipelineTests(unittest.TestCase):
         labels = dataset[0][1]
         class KnownLabels(torch.nn.Module):
             def forward(self, images):
-                return torch.nn.functional.one_hot(labels, 3).permute(2, 0, 1).float().unsqueeze(0)
+                return torch.nn.functional.one_hot(labels, 2).permute(2, 0, 1).float().unsqueeze(0)
         with tempfile.TemporaryDirectory() as folder:
             opts = main.get_argparser().parse_args(['--save_val_results', '--results_dir', folder])
             score, samples = main.validate(opts, KnownLabels(), DataLoader(dataset), 'cpu',
-                                            StreamSegMetrics(3), {0})
+                                            StreamSegMetrics(2), {0})
             self.assertAlmostEqual(score['Mean IoU'], 1.0)
+            self.assertAlmostEqual(score['Non-traversable Error Rate'], 0.0)
+            self.assertEqual(set(score['Class IoU']), {0, 1})
             self.assertEqual(samples[0][0], dataset.sample_ids[0])
             for path in (Path(folder) / 'testing').glob('*.png'):
                 with Image.open(path) as image:
@@ -266,20 +327,22 @@ class Odin1PipelineTests(unittest.TestCase):
             torch.save(payload, ckpt)
             with contextlib.redirect_stdout(io.StringIO()):
                 main.load_checkpoint(ckpt, model, opts, self.config)
-            bad = deepcopy(payload)
-            bad['class_names'] = ['wrong', 'wrong', 'wrong']
-            torch.save(bad, folder / 'bad.pth')
-            with self.assertRaisesRegex(ValueError, 'class_names mismatch'):
-                main.load_checkpoint(folder / 'bad.pth', model, opts, self.config)
+            bad_path = folder / 'bad.pth'
+            for key, value in (('num_classes', 3), ('class_names', list(reversed(payload['class_names']))),
+                               ('raw_to_train_id', {0: 1, 255: 0})):
+                with self.subTest(key=key):
+                    bad = {**payload, key: value}
+                    torch.save(bad, bad_path)
+                    with self.assertRaisesRegex(ValueError, key):
+                        main.load_checkpoint(bad_path, model, opts, self.config)
             sample = Odin1(self.root, 'testing', self.val_transform)[0][0]
             with torch.no_grad():
                 output = model(sample.unsqueeze(0))
-            self.assertEqual(tuple(output.shape), (1, 3, 544, 640))
+            self.assertEqual(tuple(output.shape), (1, 2, 544, 640))
             self.assertTrue(torch.isfinite(output).all())
             # CLI evaluation must work with only the testing tree present.
-            tiny_root = folder / 'data'
-            shutil.copytree(self.root / 'testing', tiny_root / 'testing',
-                            ignore=shutil.ignore_patterns('dense_depth'))
+            tiny_root = write_odin1(folder / 'data', self.config.source_size_hw, (('testing', 1),),
+                                   include_depth=False)
             with patch.object(torch.cuda, 'is_available', return_value=False), \
                     contextlib.redirect_stdout(io.StringIO()):
                 with patch('sys.argv', ['main.py', '--input_channels', '3', '--test_only', '--eval_split', 'testing',

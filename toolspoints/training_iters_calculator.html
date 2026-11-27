@@ -1,0 +1,436 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>训练迭代次数换算器 · DeepLabV3+ / odin1</title>
+<style>
+  :root{
+    --bg:#f5f7f9;
+    --card:#ffffff;
+    --line:#e3e8ee;
+    --line-strong:#cdd6e0;
+    --ink:#16212b;
+    --ink-2:#526473;
+    --ink-3:#8595a3;
+    --accent:#2f6f8f;
+    --accent-soft:#e8f1f6;
+    --accent-2:#2f7d5b;
+    --accent-2-soft:#eaf5ef;
+    --warn:#a8622a;
+    --warn-soft:#fdf3e7;
+    --radius:10px;
+    --mono:"Cascadia Mono","SF Mono",Consolas,"Courier New",monospace;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;padding:0}
+  body{
+    background:var(--bg);
+    color:var(--ink);
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+    font-size:14px;
+    line-height:1.6;
+    -webkit-font-smoothing:antialiased;
+  }
+  .wrap{max-width:1140px;margin:0 auto;padding:36px 24px 64px}
+
+  header{margin-bottom:26px}
+  h1{font-size:22px;font-weight:650;letter-spacing:-.2px;margin:0 0 6px}
+  .sub{color:var(--ink-2);font-size:13px;margin:0;max-width:860px}
+  .sub code{font-family:var(--mono);font-size:12px;background:#eef2f5;padding:1px 5px;border-radius:4px;color:#2c3e50}
+
+  .grid{display:grid;grid-template-columns:minmax(0,330px) minmax(0,1fr);gap:20px;align-items:start}
+  @media (max-width:900px){.grid{grid-template-columns:1fr}}
+
+  .card{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);padding:18px 18px 20px}
+  .card h2{font-size:13px;font-weight:600;letter-spacing:.02em;margin:0 0 14px;color:var(--ink-2);text-transform:uppercase}
+
+  .field{margin-bottom:14px}
+  .field:last-child{margin-bottom:0}
+  .field label{display:flex;justify-content:space-between;align-items:baseline;font-size:12.5px;color:var(--ink-2);margin-bottom:6px}
+  .field label .hint{color:var(--ink-3);font-size:11.5px;font-weight:400}
+  .field input[type=number]{
+    width:100%;padding:9px 11px;border:1px solid var(--line-strong);border-radius:7px;
+    font-family:var(--mono);font-size:14px;color:var(--ink);background:#fcfdfe;
+    transition:border-color .15s, box-shadow .15s;
+  }
+  .field input[type=number]:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-soft);background:#fff}
+  .row2{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+
+  .switch{display:flex;align-items:center;gap:9px;padding:9px 11px;border:1px solid var(--line);border-radius:7px;background:#fcfdfe;font-size:12.5px;color:var(--ink-2);cursor:pointer;user-select:none}
+  .switch input{accent-color:var(--accent);width:15px;height:15px;cursor:pointer}
+
+  .divider{height:1px;background:var(--line);margin:16px 0}
+
+  /* heroes */
+  .hero-row{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-bottom:14px}
+  @media (max-width:640px){.hero-row{grid-template-columns:1fr}}
+  .hero{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);padding:20px 22px 18px;position:relative;overflow:hidden}
+  .hero::after{content:"";position:absolute;left:0;top:0;bottom:0;width:3px;background:var(--accent)}
+  .hero.green::after{background:var(--accent-2)}
+  .hero .k{font-size:12.5px;color:var(--ink-2);margin-bottom:4px}
+  .hero .k code{font-family:var(--mono);font-size:11.5px;background:#eef2f5;padding:1px 4px;border-radius:3px}
+  .hero .v{font-family:var(--mono);font-size:40px;font-weight:600;letter-spacing:-1px;line-height:1.1}
+  .hero.green .v{color:var(--accent-2)}
+  .hero .unit{font-size:14px;color:var(--ink-3);font-weight:400;margin-left:7px}
+  .hero .calc{font-family:var(--mono);font-size:11.5px;color:var(--ink-3);margin-top:6px}
+
+  .cmdbar{display:flex;gap:10px;align-items:flex-start;background:#f7f9fb;border:1px solid var(--line);border-radius:9px;padding:12px 14px;margin-bottom:20px}
+  .cmdbar pre{margin:0;font-family:var(--mono);font-size:12px;color:#2c3e50;white-space:pre-wrap;word-break:break-all;line-height:1.7;flex:1}
+  .btn{border:1px solid var(--line-strong);background:#fff;color:var(--ink-2);border-radius:6px;padding:6px 11px;font-size:12px;cursor:pointer;transition:.15s;flex:0 0 auto;font-family:inherit}
+  .btn:hover{border-color:var(--accent);color:var(--accent);background:var(--accent-soft)}
+  .btn:active{transform:translateY(1px)}
+
+  .cards{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin-bottom:20px}
+  @media (max-width:900px){.cards{grid-template-columns:repeat(2,minmax(0,1fr))}}
+  @media (max-width:520px){.cards{grid-template-columns:1fr}}
+  .mini{background:var(--card);border:1px solid var(--line);border-radius:9px;padding:13px 15px}
+  .mini .k{font-size:11.5px;color:var(--ink-2);margin-bottom:5px}
+  .mini .k em{font-style:normal;color:var(--ink-3);font-size:10.5px;font-family:var(--mono);display:block;margin-top:1px}
+  .mini .v{font-family:var(--mono);font-size:22px;font-weight:600;letter-spacing:-.5px}
+
+  table{width:100%;border-collapse:collapse;font-size:13px}
+  th,td{padding:9px 10px;text-align:right;border-bottom:1px solid var(--line)}
+  th:first-child,td:first-child{text-align:left}
+  thead th{font-size:11.5px;font-weight:600;color:var(--ink-3);letter-spacing:.03em;text-transform:uppercase;border-bottom:1px solid var(--line-strong)}
+  tbody tr:last-child td{border-bottom:none}
+  td.num{font-family:var(--mono)}
+  tbody tr.is-target{background:var(--accent-soft)}
+  tbody tr.is-target td{font-weight:600;color:var(--accent)}
+
+  .note{display:flex;gap:9px;align-items:flex-start;font-size:12.5px;color:var(--ink-2);background:var(--warn-soft);border:1px solid #f0e0cd;border-radius:8px;padding:11px 13px;margin-top:12px;line-height:1.65}
+  .note.ok{background:var(--accent-2-soft);border-color:#d6e8de;color:#2f5f47}
+  .note b{font-weight:600}
+  .note .ico{flex:0 0 auto;font-size:13px;line-height:1.5}
+
+  .formula{font-family:var(--mono);font-size:12px;color:var(--ink-2);background:#f7f9fb;border:1px solid var(--line);border-radius:8px;padding:12px 14px;line-height:1.95;overflow-x:auto}
+  .formula b{color:var(--ink);font-weight:600}
+  .formula .c{color:var(--ink-3)}
+
+  footer{margin-top:28px;font-size:12px;color:var(--ink-3);line-height:1.8}
+  footer code{font-family:var(--mono);font-size:11.5px;background:#eef2f5;padding:1px 4px;border-radius:3px}
+
+  @media (max-width:640px){
+    .wrap{padding:24px 14px 48px}
+    h1{font-size:20px}
+    .hero .v{font-size:32px}
+    .cmdbar{flex-direction:column;align-items:stretch}
+    .cmdbar .btn{align-self:flex-start}
+    .card{overflow-x:auto;-webkit-overflow-scrolling:touch}
+    table{min-width:520px;font-size:12px}
+    th,td{padding:8px 8px}
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <header>
+    <h1>训练迭代次数换算器</h1>
+    <p class="sub">
+      基于当前 <code>main.py</code>：训练按 <code>--total_itrs</code> 计数，训练集 <code>drop_last=True</code>，
+      验证在 <code>cur_itrs % val_interval == 0</code> 或到达总迭代时触发。
+      本页同时给出两个要写进命令行的数：<code>--total_itrs</code> 与 <code>--val_interval</code>。
+    </p>
+  </header>
+
+  <div class="grid">
+
+    <!-- ============ 输入 ============ -->
+    <section class="card">
+      <h2>输入</h2>
+
+      <div class="field">
+        <label>训练集数量 <span class="hint">training/image_data</span></label>
+        <input type="number" id="nTrain" value="900" min="1" step="1">
+      </div>
+
+      <div class="field">
+        <label>验证集数量 <span class="hint">validation/image_data</span></label>
+        <input type="number" id="nVal" value="260" min="1" step="1">
+      </div>
+
+      <div class="field">
+        <label>测试集数量 <span class="hint">不参与训练</span></label>
+        <input type="number" id="nTest" value="140" min="0" step="1">
+      </div>
+
+      <div class="row2">
+        <div class="field">
+          <label>训练 batch <span class="hint">--batch_size</span></label>
+          <input type="number" id="bs" value="16" min="2" step="1">
+        </div>
+        <div class="field">
+          <label>验证 batch <span class="hint">--val_batch_size</span></label>
+          <input type="number" id="vbs" value="4" min="1" step="1">
+        </div>
+      </div>
+
+      <div class="divider"></div>
+
+      <div class="field">
+        <label>目标训练轮数 <span class="hint">epoch</span></label>
+        <input type="number" id="epochs" value="80" min="1" step="1">
+      </div>
+
+      <div class="field">
+        <label>验证频率 <span class="hint">每 N 轮验证一次</span></label>
+        <input type="number" id="everyNEpoch" value="1" min="1" step="1">
+      </div>
+
+      <div class="field">
+        <label class="switch" for="dropLast">
+          <input type="checkbox" id="dropLast" checked>
+          <span>训练集 drop_last（main.py 默认开启）</span>
+        </label>
+      </div>
+    </section>
+
+    <!-- ============ 输出 ============ -->
+    <section>
+
+      <div class="hero-row">
+        <div class="hero">
+          <div class="k">总迭代次数 · <code>--total_itrs</code></div>
+          <div class="v"><span id="outTotal">—</span><span class="unit">iters</span></div>
+          <div class="calc" id="calcTotal">—</div>
+        </div>
+        <div class="hero green">
+          <div class="k">验证间隔 · <code>--val_interval</code></div>
+          <div class="v"><span id="outVi">—</span><span class="unit">iters</span></div>
+          <div class="calc" id="calcVi">—</div>
+        </div>
+      </div>
+
+      <div class="cmdbar">
+        <pre id="cmd">—</pre>
+        <button class="btn" id="copyBtn">复制命令</button>
+      </div>
+
+      <div class="cards">
+        <div class="mini">
+          <div class="k">每轮迭代次数 <em>iters / epoch</em></div>
+          <div class="v" id="outPerEpoch">—</div>
+        </div>
+        <div class="mini">
+          <div class="k">验证集迭代次数 <em>batches / val</em></div>
+          <div class="v" id="outValIters">—</div>
+        </div>
+        <div class="mini">
+          <div class="k">全程验证次数 <em>validations</em></div>
+          <div class="v" id="outValRuns">—</div>
+        </div>
+        <div class="mini">
+          <div class="k">验证前向总量 <em>forward passes</em></div>
+          <div class="v" id="outValPasses">—</div>
+        </div>
+      </div>
+
+      <div class="card" style="margin-bottom:20px">
+        <h2>每轮覆盖与丢弃</h2>
+        <table>
+          <tbody>
+            <tr><td>每轮实际使用的样本数</td><td class="num" id="rUsed">—</td></tr>
+            <tr><td>每轮被丢弃的样本数</td><td class="num" id="rDrop">—</td></tr>
+            <tr><td>每次验证覆盖的样本数</td><td class="num" id="rValCov">—</td></tr>
+            <tr><td>验证间隔折合轮数</td><td class="num" id="rValEvery">—</td></tr>
+            <tr><td>单轮训练 + 一次验证的前向批数</td><td class="num" id="rPerEpochCost">—</td></tr>
+            <tr><td>测试集（仅最终评估）</td><td class="num" id="rTest">—</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="card">
+        <h2>轮数 → 两个参数 对照</h2>
+        <table>
+          <thead>
+            <tr><th>训练轮数</th><th>--total_itrs</th><th>--val_interval</th><th>验证次数</th></tr>
+          </thead>
+          <tbody id="tblBody"></tbody>
+        </table>
+      </div>
+
+      <div id="notes"></div>
+
+      <div class="card" style="margin-top:20px">
+        <h2>计算方式（与 main.py 一致）</h2>
+        <div class="formula">
+<span class="c">// 训练集开了 drop_last=True（main.py:470-471）</span>
+每轮迭代 = <b>floor(训练集数量 ÷ 训练 batch)</b>
+总迭代   = <b>训练轮数 × 每轮迭代</b>                  → --total_itrs
+
+<span class="c">// 验证间隔：默认每轮验证一次</span>
+验证间隔 = <b>N × 每轮迭代</b>（N = 每几轮验证一次，默认 1）→ --val_interval
+
+<span class="c">// 验证集不丢弃末尾（main.py:442）</span>
+验证集迭代 = <b>ceil(验证集数量 ÷ 验证 batch)</b>
+
+<span class="c">// 触发条件（main.py:536）</span>
+全程验证次数 = floor(总迭代 ÷ 验证间隔) + 1（若不能整除）
+验证前向总量 = 全程验证次数 × 验证集迭代
+        </div>
+      </div>
+
+    </section>
+  </div>
+
+  <footer>
+    提示：<code>--total_itrs</code> 同时是 PolyLR 的衰减地平线（<code>utils/scheduler.py:11</code>），
+    换轮数会改变整条学习率曲线，建议同时复核 <code>--lr</code>。<br>
+    <code>--val_interval</code> 越小，<code>best</code> 模型的选优次数越多，指标会略偏乐观；每轮一次是常用折中。<br>
+    main.py 默认值：<code>batch_size=16</code>、<code>val_batch_size=4</code>、<code>total_itrs=30000</code>、<code>val_interval=100</code>。
+  </footer>
+</div>
+
+<script>
+(function(){
+  const $ = id => document.getElementById(id);
+  const el = {
+    nTrain:$('nTrain'), nVal:$('nVal'), nTest:$('nTest'),
+    bs:$('bs'), vbs:$('vbs'), epochs:$('epochs'), everyN:$('everyNEpoch'),
+    dropLast:$('dropLast'),
+    total:$('outTotal'), vi:$('outVi'),
+    calcTotal:$('calcTotal'), calcVi:$('calcVi'),
+    cmd:$('cmd'), perEpoch:$('outPerEpoch'),
+    valIters:$('outValIters'), valRuns:$('outValRuns'), valPasses:$('outValPasses'),
+    rUsed:$('rUsed'), rDrop:$('rDrop'), rValCov:$('rValCov'),
+    rValEvery:$('rValEvery'), rPerEpochCost:$('rPerEpochCost'), rTest:$('rTest'),
+    tbl:$('tblBody'), notes:$('notes')
+  };
+
+  const fmt = n => Number(n).toLocaleString('en-US');
+
+  function readInt(input, fallback, min){
+    let v = parseInt(input.value, 10);
+    if (!Number.isFinite(v) || v < min) v = fallback;
+    return v;
+  }
+
+  // 通用计算：给训练集/验证集/batch/轮数/每N轮，返回全套数值
+  function solve(nTrain, nVal, bs, vbs, epochs, everyN, dropLast){
+    const perEpoch = dropLast ? Math.floor(nTrain / bs) : Math.ceil(nTrain / bs);
+    const total     = perEpoch * epochs;
+    const valIters  = Math.ceil(nVal / vbs);
+    const vi        = perEpoch * everyN;                 // 每 N 轮验证一次
+    const valRuns   = (total > 0 && vi > 0)
+      ? Math.floor(total / vi) + (total % vi === 0 ? 0 : 1)
+      : 0;
+    return {perEpoch, total, valIters, vi, valRuns, valPasses: valRuns * valIters};
+  }
+
+  function compute(){
+    const nTrain  = readInt(el.nTrain, 900, 1);
+    const nVal    = readInt(el.nVal, 260, 1);
+    const nTest   = readInt(el.nTest, 140, 0);
+    const bs      = readInt(el.bs, 16, 2);
+    const vbs     = readInt(el.vbs, 4, 1);
+    const epochs  = readInt(el.epochs, 80, 1);
+    const everyN  = readInt(el.everyN, 1, 1);
+    const dropLast= el.dropLast.checked;
+
+    const r = solve(nTrain, nVal, bs, vbs, epochs, everyN, dropLast);
+
+    // heroes
+    el.total.textContent = fmt(r.total);
+    el.vi.textContent    = fmt(r.vi);
+    el.calcTotal.textContent = epochs + ' 轮 × ' + r.perEpoch + ' 迭代/轮';
+    el.calcVi.textContent    = (everyN === 1)
+      ? '= 每轮迭代（每轮验证一次）'
+      : everyN + ' 轮 × ' + r.perEpoch + ' 迭代/轮（每 ' + everyN + ' 轮验证一次）';
+
+    // 卡片
+    el.perEpoch.textContent  = fmt(r.perEpoch);
+    el.valIters.textContent  = fmt(r.valIters);
+    el.valRuns.textContent   = fmt(r.valRuns);
+    el.valPasses.textContent = fmt(r.valPasses);
+
+    // 明细
+    const used = r.perEpoch * bs;
+    const drop = dropLast ? Math.max(0, nTrain - used) : 0;
+    el.rUsed.textContent = fmt(used) + ' / ' + fmt(nTrain);
+    el.rDrop.textContent = fmt(drop);
+    el.rValCov.textContent = fmt(r.valIters * vbs) + ' 张容量 / 实际 ' + fmt(nVal);
+    el.rValEvery.textContent = (r.perEpoch > 0)
+      ? (r.vi / r.perEpoch).toFixed(2) + ' 轮'
+      : '—';
+    el.rPerEpochCost.textContent = fmt(r.perEpoch) + ' + ' + fmt(r.valIters);
+    el.rTest.textContent = fmt(nTest) + ' 张（不参与训练与选模型）';
+
+    // 命令
+    el.cmd.textContent =
+      'python main.py --total_itrs ' + r.total +
+      ' --val_interval ' + r.vi +
+      ' --batch_size ' + bs +
+      ' --val_batch_size ' + vbs;
+
+    // 对照表
+    const rows = [10,20,30,40,50,60,80,100,120,150];
+    if (!rows.includes(epochs)) rows.push(epochs);
+    rows.sort((a,b)=>a-b);
+    el.tbl.innerHTML = rows.map(e=>{
+      const s = solve(nTrain, nVal, bs, vbs, e, everyN, dropLast);
+      const cls = e === epochs ? ' class="is-target"' : '';
+      return '<tr'+cls+'><td>'+e+'</td><td class="num">'+fmt(s.total)+
+             '</td><td class="num">'+fmt(s.vi)+
+             '</td><td class="num">'+fmt(s.valRuns)+'</td></tr>';
+    }).join('');
+
+    // 提示
+    const notes = [];
+    if (bs < 2) {
+      notes.push(['⚠','训练 batch 小于 2，main.py 会直接报错（ASPP 含 BatchNorm，需 batch ≥ 2，见 main.py:420）。']);
+    }
+    if (bs > nTrain) {
+      notes.push(['⚠','训练 batch 大于训练集数量（'+bs+' > '+nTrain+'），训练加载器为空，main.py 会报错（main.py:473）。']);
+    }
+    if (drop > 0) {
+      notes.push(['·','drop_last 每轮丢弃 '+drop+' 张，等效训练集 '+used+' 张；让 batch 整除训练集数量可避免丢弃。']);
+    }
+    if (r.valRuns === 0) {
+      notes.push(['⚠','每轮迭代为 0，无法换算，请先调小 batch。']);
+    } else {
+      if (everyN === 1) {
+        notes.push(['✓','当前为「每轮验证一次」：'+epochs+' 轮共验证 '+r.valRuns+
+          ' 次，每次 '+fmt(r.valIters)+' 个 batch，累计 '+fmt(r.valPasses)+' 次前向。','ok']);
+      } else {
+        notes.push(['·','当前为「每 '+everyN+' 轮验证一次」：共验证 '+r.valRuns+
+          ' 次。若改回每轮一次，--val_interval 应为 '+fmt(r.perEpoch)+'。']);
+      }
+      if (r.valRuns > 120) {
+        notes.push(['·','验证 '+r.valRuns+' 次偏多（每次 '+fmt(r.valIters)+
+          ' 个 batch），训练时间会被验证明显拉长；可把验证频率调成每 2~3 轮一次。']);
+      }
+    }
+    if (epochs >= 200) {
+      notes.push(['·','目标轮数 '+epochs+' 偏大，1300 张量级下容易过拟合，建议 50~100 轮起步。']);
+    }
+    el.notes.innerHTML = notes.map(([ico,text,cls])=>{
+      return '<div class="note '+(cls||'')+'"><span class="ico">'+ico+'</span><span>'+text+'</span></div>';
+    }).join('');
+  }
+
+  // 复制
+  $('copyBtn').addEventListener('click', async ()=>{
+    const btn = $('copyBtn');
+    try{
+      await navigator.clipboard.writeText(el.cmd.textContent);
+      btn.textContent = '已复制';
+    }catch(e){
+      const range = document.createRange();
+      range.selectNodeContents(el.cmd);
+      const sel = getSelection(); sel.removeAllRanges(); sel.addRange(range);
+      btn.textContent = '按 Ctrl+C';
+    }
+    setTimeout(()=>{ btn.textContent = '复制命令'; }, 1400);
+  });
+
+  ['nTrain','nVal','nTest','bs','vbs','epochs','everyNEpoch'].forEach(id=>{
+    $(id).addEventListener('input', compute);
+  });
+  el.dropLast.addEventListener('change', compute);
+
+  compute();
+})();
+</script>
+</body>
+</html>

@@ -10,12 +10,12 @@ from utils.preprocessing import read_depth
 
 class Odin1(Dataset):
     splits = ('training', 'validation', 'testing')
-    num_classes = 3
-    class_names = ('不可通行', '可通行', '天空')
-    raw_to_train_id = {0: 0, 255: 1, 128: 2}
-    cmap = np.array([(220, 50, 50), (40, 200, 60), (60, 140, 240)], dtype=np.uint8)
-    # Display class IDs using the dataset's original grayscale semantics.
-    mask_gray_values = tuple(raw for raw, _ in sorted(raw_to_train_id.items(), key=lambda item: item[1]))
+    class_names = ('非可通行', '可通行')
+    num_classes = len(class_names)
+    raw_to_train_id = {0: 0, 255: 1}
+    ignore_index = 255
+    cmap = np.array([(220, 50, 50), (40, 200, 60)], dtype=np.uint8)
+    mask_gray_values = (0, 255)
 
     def __init__(self, root, split='training', transform=None, return_metadata=False,
                  input_channels=None):
@@ -75,7 +75,8 @@ class Odin1(Dataset):
             raise ValueError('Raw labels must be a two-dimensional integer array')
         unexpected = set(np.unique(raw).tolist()) - set(cls.raw_to_train_id)
         if unexpected:
-            raise ValueError('Unexpected raw label values: %s' % sorted(unexpected))
+            raise ValueError('Unexpected raw label values %s. Expected binary labels 0 and 255.' %
+                             sorted(unexpected))
         encoded = np.empty(raw.shape, dtype=np.uint8)
         for raw_value, train_id in cls.raw_to_train_id.items():
             encoded[raw == raw_value] = train_id
@@ -86,7 +87,7 @@ class Odin1(Dataset):
         ids = np.asarray(target)
         if (not np.issubdtype(ids.dtype, np.integer) or
                 np.any(ids < 0) or np.any(ids >= cls.num_classes)):
-            raise ValueError('Class IDs must be integers in {0, 1, 2}')
+            raise ValueError('Class IDs must be integers between 0 and %d' % (cls.num_classes - 1))
         return cls.cmap[ids]
 
     def __len__(self):
@@ -98,6 +99,8 @@ class Odin1(Dataset):
             with Image.open(image_path) as source:
                 image = source.convert('RGB')
             with Image.open(target_path) as source:
+                if source.format != 'PNG' or source.mode != 'L':
+                    raise ValueError('Expected an 8-bit single-channel grayscale PNG label')
                 target = Image.fromarray(self.encode_target(np.array(source)))
             if image.size != target.size:
                 raise ValueError('Image WH %s and label WH %s differ' % (image.size, target.size))

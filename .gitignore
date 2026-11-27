@@ -12,5 +12,6 @@ test_results
 .workbuddy/
 segdataodin/*.png
 segdataodin/**/*.png
+/odin1_binary/**/*.png
 wkb/*.png
 wkb/**/*.png

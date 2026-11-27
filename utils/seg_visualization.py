@@ -26,7 +26,7 @@ def make_visuals(cropped_rgb, pred, decode_target, target=None):
 
 
 def save_index_mask(path, class_ids, gray_values):
-    """Keep 0/1/2 pixel indices and attach black/white/gray PNG display colors."""
+    """Keep class indices and attach the corresponding grayscale PNG display colors."""
     ids = np.asarray(class_ids)
     shades = np.asarray(gray_values)
     if (ids.ndim != 2 or not np.issubdtype(ids.dtype, np.integer)
@@ -44,7 +44,7 @@ def save_index_mask(path, class_ids, gray_values):
 
 
 def save_sample_results(output_dir, sample_id, visuals, mask_gray_values):
-    """Five types with GT, three without GT; no separate prediction-color PNG."""
+    """Save the supplied images and apply the grayscale palette to class-ID masks."""
     prefix = Path(output_dir) / sample_id
     prefix.parent.mkdir(parents=True, exist_ok=True)
     for name, array in visuals.items():

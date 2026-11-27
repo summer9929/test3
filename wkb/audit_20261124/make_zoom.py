@@ -6,8 +6,6 @@ import numpy as np
 
 ROOT = r"E:\Axiangmu\DeepLabV3Plus-Pytorch-master\segdataodin"
 OUT = r"E:\Axiangmu\DeepLabV3Plus-Pytorch-master\wkb\audit_20261124"
-CMAP = np.array([(220, 50, 50), (60, 140, 240), (40, 200, 60)], np.uint8)
-RAW2ID = {0: 0, 128: 1, 255: 2}
 
 
 def load(split, sid):
@@ -17,11 +15,9 @@ def load(split, sid):
     return rgb, gt, dep
 
 
-def gt_color(gt):
-    ids = np.zeros_like(gt, dtype=np.uint8)
-    for k, v in RAW2ID.items():
-        ids[gt == k] = v
-    return CMAP[ids]
+def display_gt(gt):
+    """Display the stored grayscale pixels in the RGB close-up."""
+    return np.repeat(gt[..., None], 3, axis=-1)
 
 
 def gt_boundary(gt):
@@ -62,7 +58,7 @@ def main():
     boxes = [(0, 0, 420, 380), (520, 600, 940, 980), (1050, 620, 1470, 1000)]
     rows = []
     for (x0, y0, x1, y1) in boxes:
-        rows.append(band([rgb[y0:y1, x0:x1], ov[y0:y1, x0:x1], gt_color(gt)[y0:y1, x0:x1]]))
+        rows.append(band([rgb[y0:y1, x0:x1], ov[y0:y1, x0:x1], display_gt(gt[y0:y1, x0:x1])]))
     Image.fromarray(stack(rows)).save(os.path.join(OUT, 'fig03_zoom_gt_boundary.png'))
     print('fig03 ok')
 
@@ -72,7 +68,7 @@ def main():
     ov2 = rgb2.copy()
     ov2[b2] = (255, 0, 255)
     x0, y0, x1, y1 = 700, 500, 1250, 1050
-    Image.fromarray(band([rgb2[y0:y1, x0:x1], ov2[y0:y1, x0:x1], gt_color(gt2)[y0:y1, x0:x1]])).save(
+    Image.fromarray(band([rgb2[y0:y1, x0:x1], ov2[y0:y1, x0:x1], display_gt(gt2[y0:y1, x0:x1])])).save(
         os.path.join(OUT, 'fig04_zoom_tractor.png'))
     print('fig04 ok')
 

@@ -9,7 +9,9 @@ from PIL import Image
 from tqdm import tqdm
 
 from datasets import Odin1
-from main import available_models, build_model, get_preprocess_config, get_transforms, load_checkpoint
+from main import (add_fusion_arguments, available_models, build_model, fusion_config,
+                  get_preprocess_config, get_transforms, load_checkpoint, read_model_checkpoint,
+                  validate_checkpoint_classes)
 from utils.seg_visualization import make_visuals, save_sample_results
 from utils.preprocessing import read_depth
 
@@ -22,6 +24,7 @@ def get_argparser():
     parser.add_argument('--input_channels', type=int, choices=[3, 4], default=4)
     parser.add_argument('--dataset', choices=['odin1'], default='odin1')
     parser.add_argument('--model', choices=available_models(), default='deeplabv3plus_mobilenet')
+    add_fusion_arguments(parser)
     parser.add_argument('--output_stride', type=int, choices=[8, 16], default=16)
     parser.add_argument('--separable_conv', action='store_true')
     parser.add_argument('--ckpt', required=True)
@@ -101,6 +104,12 @@ def main():
     opts = parser.parse_args()
     if not Path(opts.ckpt).is_file():
         parser.error('Checkpoint not found: %s' % opts.ckpt)
+    try:
+        checkpoint = read_model_checkpoint(opts.ckpt)
+        opts.num_classes = validate_checkpoint_classes(checkpoint)
+        vars(opts).update(fusion_config(opts, checkpoint))
+    except ValueError as error:
+        parser.error(str(error))
     os.environ['CUDA_VISIBLE_DEVICES'] = opts.gpu_id
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     config = get_preprocess_config(opts.input_channels)
@@ -109,7 +118,7 @@ def main():
     depth_files = (pair_depth_files(image_files, opts.depth_input) if opts.input_channels == 4
                    else [None] * len(image_files))
     model = build_model(opts, pretrained_backbone=False)
-    load_checkpoint(opts.ckpt, model, opts, config)
+    load_checkpoint(opts.ckpt, model, opts, config, checkpoint=checkpoint)
     model.to(device).eval()
     print('Device: %s; preprocessing: %s' % (device, config.to_dict()))
     with torch.no_grad():
@@ -121,7 +130,10 @@ def main():
                 image, _, metadata = transform(image, return_metadata=True, depth=depth)
             except (ValueError, OSError) as error:
                 raise ValueError('%s: %s' % (image_path, error)) from error
-            pred = model(image.unsqueeze(0).to(device)).argmax(1)[0].cpu().numpy()
+            logits = model(image.unsqueeze(0).to(device))
+            if logits.shape != (1, opts.num_classes, *image.shape[-2:]):
+                raise ValueError('Model output does not match the binary ODIN1 input geometry')
+            pred = logits.argmax(1)[0].cpu().numpy()
             if opts.save_val_results_to:
                 visuals = make_visuals(metadata['cropped_rgb'], pred, Odin1.decode_target)
                 save_sample_results(opts.save_val_results_to, sample_id, visuals, Odin1.mask_gray_values)

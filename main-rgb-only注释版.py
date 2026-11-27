@@ -1,11 +1,10 @@
 """DeepLabV3+ odin1 training/evaluation and the single preprocessing declaration."""
 
 # =============================================================================
-# main.py —— DeepLabV3+ 三分类（不可通行 / 可通行 / 天空）训练与评估入口
+# main.py —— DeepLabV3+ RGB 二分类（非可通行 / 可通行）训练与评估注释
 # =============================================================================
 # 设计要点：
-#   1. "预处理只有一个声明处"：本文件顶部的 4 个尺寸常量 + mean/std 就是全项目
-#      唯一的尺寸/归一化真源，其他模块（Dataset、predict）都从这里取。
+#   1. main.py 统一声明尺寸与归一化配置。直接运行本文件时，使用该入口的 RGB 模式。
 #   2. 数据管线（H,W 约定）：
 #         原图 1296×1600
 #           → 中心裁剪 1088×1280     （ODIN1_CROP_SIZE_HW）
@@ -30,13 +29,14 @@ from tqdm import tqdm           # 验证进度条
 
 import network                  # 模型工厂 network.modeling
 import utils                    # PolyLR / FocalLoss / set_bn_momentum
-from datasets import Odin1      # odin1 三分类数据集
+from datasets import Odin1      # ODIN1 二分类数据集
 from metrics import StreamSegMetrics          # 混淆矩阵 → mIoU/Acc/各类 IoU
 from utils import ext_transforms as et        # 成对几何/张量变换（Resize/CenterCrop/ToTensor/Normalize）
 from utils.preprocessing import PreprocessConfig, SegmentationPreprocessor
 # PreprocessConfig        ：不可变的预处理配置（源尺寸/裁剪尺寸/输入尺寸/均值/标准差）
 # SegmentationPreprocessor：把"裁剪 → 缩放/归一化"两级串起来的可调用对象
 from utils.seg_visualization import make_visuals, save_sample_results
+from main import report_score, validate_checkpoint_classes
 # make_visuals        ：生成 image / pred_id / overlay / target_* 等可视化数组
 # save_sample_results ：按 <样本ID>_<类型>.png 落盘
 
@@ -56,7 +56,7 @@ def get_preprocess_config():
     """把上面的常量组装成不可变的配置对象（构造时会做合法性校验）。"""
     # PreprocessConfig.__post_init__ 会校验：尺寸为正整数二元组、裁剪不超过源尺寸、std 全为正
     return PreprocessConfig(ODIN1_SOURCE_SIZE_HW, ODIN1_CROP_SIZE_HW,
-                            ODIN1_INPUT_SIZE_HW, ODIN1_MEAN, ODIN1_STD)
+                            ODIN1_INPUT_SIZE_HW, ODIN1_MEAN, ODIN1_STD, input_channels=3)
 
 
 def get_transforms(config=None):
@@ -101,11 +101,11 @@ def get_argparser():
     """声明全部命令行参数（真正的取值校验在 main() 开头）。"""
     parser = argparse.ArgumentParser(description=__doc__)
     # ---- 数据相关 ----
-    # 默认指向项目下的 segdataodin（绝对路径，不受当前工作目录影响）
-    parser.add_argument('--data_root', default=str(PROJECT_ROOT / 'segdataodin'))
+    # 默认使用项目下的二分类数据目录，支持用 --data_root 指定新目录。
+    parser.add_argument('--data_root', default=str(PROJECT_ROOT / 'odin1_binary'))
     # 目前只支持 odin1（单数据集版本，不含混合模式）
     parser.add_argument('--dataset', choices=['odin1'], default='odin1')
-    # 类别数由 Odin1.num_classes 唯一确定（=3），传其他值会被 argparse 直接拒绝
+    # 类别数由 Odin1.num_classes 唯一确定。
     parser.add_argument('--num_classes', type=int, choices=[Odin1.num_classes], default=Odin1.num_classes)
     # ---- 模型相关 ----
     parser.add_argument('--model', default='deeplabv3plus_mobilenet', choices=available_models())
@@ -194,11 +194,13 @@ def checkpoint_metadata(opts, config):
     """生成要写进检查点的语义元数据（用于加载时的一致性校验）。"""
     return {
         'dataset': 'odin1', 'num_classes': Odin1.num_classes,
-        'class_names': list(Odin1.class_names),           # ("不可通行","可通行","天空")
-        'raw_to_train_id': dict(Odin1.raw_to_train_id),   # {0:0, 255:1, 128:2}
+        'class_names': list(Odin1.class_names),           # 顺序与训练 ID 一致
+        'raw_to_train_id': dict(Odin1.raw_to_train_id),        # {0: 0, 255: 1}
         'model': opts.model, 'output_stride': opts.output_stride,
         'separable_conv': opts.separable_conv,
         'preprocess_config': config.to_dict(),            # 尺寸/归一化的完整快照
+        'input_channels': 3, 'channel_order': ['R_n', 'G_n', 'B_n'],
+        'depth_encoding': None,
     }
 
 
@@ -211,17 +213,14 @@ def load_checkpoint(path, model, opts, config):
     checkpoint = torch.load(path, map_location='cpu', weights_only=True)
     if not isinstance(checkpoint, dict) or 'model_state' not in checkpoint:
         raise ValueError('Expected a project checkpoint with model_state: %s' % path)
+    validate_checkpoint_classes(checkpoint)
     expected = checkpoint_metadata(opts, config)
-    # ---- 逐项比对"语义"字段：不一致直接报错 ----
-    # 注意：只有"检查点里存在该键"时才比对；缺失的键留给下面的警告逻辑
-    for key in ('dataset', 'num_classes', 'class_names', 'raw_to_train_id',
-                'model', 'output_stride', 'separable_conv'):
+    # 类别语义由主入口统一校验。下面再逐项比对架构字段。
+    for key in ('dataset', 'model', 'output_stride', 'separable_conv', 'input_channels',
+                'channel_order', 'depth_encoding'):
         if key in checkpoint and checkpoint[key] != expected[key]:
             raise ValueError('Checkpoint %s mismatch: saved=%r, requested=%r' %
                              (key, checkpoint[key], expected[key]))
-    # 类别语义缺失时无法自动校验，仅提示（例如旧格式检查点）
-    if 'class_names' not in checkpoint or 'raw_to_train_id' not in checkpoint:
-        print('Checkpoint lacks class metadata; class semantics cannot be verified automatically.')
     # ---- 预处理配置：只警告、不报错 ----
     # 原因：尺寸不一致仍可能被有意使用（如换分辨率评估），但必须让用户知情
     saved = checkpoint.get('preprocess_config')
@@ -234,7 +233,7 @@ def load_checkpoint(path, model, opts, config):
     try:
         model.load_state_dict(checkpoint['model_state'], strict=True)
     except RuntimeError as error:
-        raise ValueError('Checkpoint does not match the selected three-class model: %s' % error) from error
+        raise ValueError('Checkpoint does not match the selected two-class model: %s' % error) from error
     print('Loaded checkpoint: %s' % path)
     return checkpoint
 
@@ -251,9 +250,9 @@ def validate(opts, model, loader, device, metrics, ret_samples_ids=None):
             # 批次可能是 2 元组 (image,label) 或 3 元组 (image,label,metadata)
             images, labels = batch[:2]
             outputs = model(images.to(device, dtype=torch.float32))
-            # 形状断言：通道数必须是 3，空间尺寸必须与标签一致
+            # 形状断言：输出通道数必须等于类别数，空间尺寸必须与标签一致。
             if outputs.shape[1] != Odin1.num_classes or outputs.shape[-2:] != labels.shape[-2:]:
-                raise ValueError('Model output and three-class label shape mismatch')
+                raise ValueError('Model output and two-class label shape mismatch')
             # argmax 得到每像素类别索引（仍是网络分辨率）
             preds = outputs.argmax(1).cpu().numpy()
             # 累计混淆矩阵（在网络分辨率上）
@@ -274,20 +273,12 @@ def validate(opts, model, loader, device, metrics, ret_samples_ids=None):
                     sid = metadata['sample_id'][j]
                     if opts.save_val_results:
                         # 写入 results/<split>/<sample_id>_<类型>.png
-                        save_sample_results(Path(opts.results_dir) / loader.dataset.split, sid, visuals)
+                        save_sample_results(Path(opts.results_dir) / loader.dataset.split, sid, visuals,
+                                            loader.dataset.mask_gray_values)
                     # 只为每个批次取第一个样本做 visdom 展示，避免刷屏
                     if selected and j == 0:
                         ret_samples.append((sid, visuals))
     return metrics.get_results(), ret_samples
-
-
-def report_score(score, config):
-    """打印指标，并显式标注"指标是在哪个分辨率上算的"。"""
-    h, w = config.input_size_hw
-    print('Metric resolution WH: %dx%d' % (w, h))    # 例如 640x544（宽×高）
-    print(StreamSegMetrics.to_str(score))            # Overall Acc / Mean Acc / Mean IoU 等
-    for class_id, name in enumerate(Odin1.class_names):
-        print('Class %d (%s) IoU: %.6f' % (class_id, name, score['Class IoU'][class_id]))
 
 
 def main():
@@ -343,7 +334,7 @@ def main():
     # 仅当有多张 GPU 时才包 DataParallel（单卡保持原始模型，便于取 backbone/classifier）
     if device.type == 'cuda' and torch.cuda.device_count() > 1:
         model = nn.DataParallel(model)
-    # 三分类专用指标：mIoU / Acc / 各类 IoU / 可通行 P-R
+    # 二分类指标通过 2×2 混淆矩阵累计。
     metrics = StreamSegMetrics(Odin1.num_classes)
     # visdom 采样批次索引（注意是 batch 索引，不是样本索引）
     sample_ids = set(range(min(opts.vis_num_samples, len(val_loader)))) if vis else None
@@ -387,7 +378,7 @@ def main():
                  else torch.optim.lr_scheduler.StepLR(optimizer, opts.step_size, gamma=0.1))
 
     # ---- 11. 损失函数 ----
-    # focal_loss 的 FocalLoss 默认 gamma=0，实际近似退化为交叉熵；ignore_index=255 兼容旧标签约定
+    # 标签编码后，ignore_index=255 专用于忽略像素。
     criterion = (utils.FocalLoss(ignore_index=255, size_average=True) if opts.loss_type == 'focal_loss'
                  else nn.CrossEntropyLoss(ignore_index=255))
 
@@ -419,8 +410,8 @@ def main():
         payload.update(cur_itrs=int(cur_itrs), cur_epochs=int(cur_epochs), best_score=float(best_score),
                        model_state=raw_model.state_dict(), optimizer_state=optimizer.state_dict(),
                        scheduler_state=scheduler.state_dict())
-        # 命名规则：<best|latest>_<模型名>_odin1_os<stride>.pth
-        path = checkpoint_dir / ('%s_%s_odin1_os%d.pth' % (kind, opts.model, opts.output_stride))
+        # 命名规则：<best|latest>_<模型名>_odin1_os<stride>_2cls.pth
+        path = checkpoint_dir / ('%s_%s_odin1_os%d_2cls.pth' % (kind, opts.model, opts.output_stride))
         torch.save(payload, path)
         print('Model saved: %s' % path)
 
@@ -465,5 +456,10 @@ def main():
     save_ckpt('latest')
 
 
-if __name__ == '__&#8203;main__':
-    main()
+if __name__ == '__main__':
+    import sys
+
+    from main import main as run_training
+
+    sys.argv[1:1] = ['--input_channels', '3']
+    run_training()
